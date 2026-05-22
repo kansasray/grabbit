@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import Optional
@@ -7,6 +8,8 @@ import yt_dlp
 
 from app.config import settings
 from app.services.task_manager import TaskManager
+
+log = logging.getLogger(__name__)
 
 FORMAT_MAP = {
     "best": "bv*+ba/b",
@@ -22,7 +25,8 @@ class YtDlpService:
     def __init__(self, download_dir: Path, task_manager: TaskManager):
         self.download_dir = download_dir
         self.task_manager = task_manager
-        self._semaphore = asyncio.Semaphore(3)
+        # Honour the configured concurrency limit instead of a hard-coded 3.
+        self._semaphore = asyncio.Semaphore(settings.max_concurrent_downloads)
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
     def _make_progress_hook(self, task_id: str):
@@ -68,6 +72,11 @@ class YtDlpService:
                     "merge_output_format": "mp4",
                     "quiet": True,
                     "no_warnings": True,
+                    # Restrict output filenames to a safe ASCII charset and cap
+                    # length — long / special-Unicode titles otherwise fail or
+                    # produce unexpected paths on some filesystems.
+                    "restrictfilenames": True,
+                    "trim_file_name": 150,
                     "extractor_args": {
                         "facebook": {"js_runtimes": ["node"]},
                         "youtube": {"js_runtimes": ["node"]},
@@ -103,8 +112,11 @@ class YtDlpService:
                     task_id, status="failed", error="Download timed out (10 min)"
                 )
             except Exception as e:
+                # Log full detail server-side; expose only a generic message via
+                # the task status (raw yt-dlp errors can contain URLs / paths).
+                log.warning("download failed for task %s: %s", task_id, e)
                 self.task_manager.update_task(
-                    task_id, status="failed", error=str(e)
+                    task_id, status="failed", error="Download failed"
                 )
 
     def _do_download(self, opts: dict, url: str) -> Optional[str]:

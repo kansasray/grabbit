@@ -24,3 +24,20 @@ Thumbs.db
 # Backend temp files
 backend/downloads/
 /tmp/grabbit_downloads/
+
+# === security-baseline (managed) ===
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+secrets.*
+*.keystore
+.DS_Store
+__pycache__/
+# === end security-baseline ===

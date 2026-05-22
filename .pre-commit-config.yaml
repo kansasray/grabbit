@@ -1,0 +1,6 @@
+# Security baseline — 見 security/baseline/。gitleaks:commit 前掃到金鑰即擋下 commit。
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks

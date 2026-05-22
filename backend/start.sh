@@ -5,7 +5,22 @@
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 export GRABBIT_COOKIES_FILE="/tmp/grabbit_cookies.txt"
-export GRABBIT_API_KEY="${GRABBIT_API_KEY:-change-me-in-production}"
+
+# API key MUST be provided by the caller / launchd environment. Never fall back
+# to a hard-coded default — that would start the backend with a public key.
+if [ -z "${GRABBIT_API_KEY:-}" ]; then
+  for kf in "$HOME/.config/grabbit/api_key" /tmp/grabbit_api_key.txt; do
+    if [ -f "$kf" ]; then
+      export GRABBIT_API_KEY="$(cat "$kf")"
+      break
+    fi
+  done
+fi
+if [ -z "${GRABBIT_API_KEY:-}" ]; then
+  echo "FATAL: GRABBIT_API_KEY is not set." >&2
+  echo "Set it in the environment, or write it to ~/.config/grabbit/api_key" >&2
+  exit 1
+fi
 
 for f in "$HOME/.config/grabbit/obs_password" /tmp/grabbit_obs_password.txt; do
   if [ -f "$f" ]; then

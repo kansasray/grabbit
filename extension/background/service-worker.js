@@ -104,10 +104,10 @@ async function handleRecordingAction(action) {
 
     const settings = await chrome.storage.local.get(['apiBaseUrl', 'apiKey']);
     const baseUrl = settings.apiBaseUrl.replace(/\/$/, '');
-    const directUrl = `${baseUrl}${data.download_url}?key=${encodeURIComponent(settings.apiKey || '')}`;
+    const fileUrl = `${baseUrl}${data.download_url}`;
     const downloadPath = `${DOWNLOAD_BASE_DIR}/audio/${data.filename}`;
     try {
-      await chromeDownload(directUrl, downloadPath);
+      await downloadBackendFile(fileUrl, settings.apiKey, downloadPath);
     } catch (err) {
       console.error('Grabbit SW: recording file download failed:', err);
     }
@@ -203,6 +203,32 @@ async function fetchAndDownload(url, filename) {
   } finally {
     setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
   }
+}
+
+/**
+ * Convert a Blob to a data: URL.
+ * MV3 service workers have no URL.createObjectURL, so to feed a fetched blob
+ * into chrome.downloads.download we encode it as a data URL instead.
+ */
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Failed to read blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Download a backend file. The API key is sent in the X-API-Key header (never
+ * in the URL — a query-string key leaks into access logs and browser history).
+ */
+async function downloadBackendFile(fileUrl, apiKey, downloadPath) {
+  const resp = await fetch(fileUrl, { headers: { 'X-API-Key': apiKey || '' } });
+  if (!resp.ok) throw new Error(`File fetch failed: ${resp.status}`);
+  const blob = await resp.blob();
+  const dataUrl = await blobToDataUrl(blob);
+  return chromeDownload(dataUrl, downloadPath);
 }
 
 // ─── Download queue (chrome.storage.session) ───────────────────
@@ -372,10 +398,8 @@ async function pollSingleTask(taskId) {
     console.log('Grabbit SW: backend task completed, downloading file:', downloadPath);
 
     try {
-      // Download via direct URL with API key as query param
-      // (MV3 service workers don't support URL.createObjectURL)
-      const directUrl = `${fileUrl}?key=${encodeURIComponent(info.apiKey)}`;
-      await chromeDownload(directUrl, downloadPath);
+      // Fetch the file with the API key in the X-API-Key header (no key in URL).
+      await downloadBackendFile(fileUrl, info.apiKey, downloadPath);
 
       if (info.queueId) {
         await handleQueueUpdate({ id: info.queueId, status: 'done', filename, progress: 100 });

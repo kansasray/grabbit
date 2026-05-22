@@ -308,7 +308,12 @@ function updateProgress(banner, { phase, scanned, totalPosts, downloaded, totalM
     html = `<div class="grabbit-progress-text grabbit-progress-warn">Cancelled. Downloaded ${downloaded || 0} files.${skippedHtml}</div>`;
     setTimeout(() => banner.remove(), 5000);
   } else if (phase === 'error') {
-    html = `<div class="grabbit-progress-text grabbit-progress-error">Error: ${error}</div>`;
+    // `error` may carry text from a failed fetch — escape before innerHTML.
+    const safeError = String(error ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    html = `<div class="grabbit-progress-text grabbit-progress-error">Error: ${safeError}</div>`;
     setTimeout(() => banner.remove(), 8000);
   }
 
