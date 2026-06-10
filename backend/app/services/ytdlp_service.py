@@ -3,10 +3,12 @@ import logging
 import os
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import yt_dlp
 
 from app.config import settings
+from app.errors import safe_download_error
 from app.services.task_manager import TaskManager
 
 log = logging.getLogger(__name__)
@@ -19,6 +21,16 @@ FORMAT_MAP = {
     "1440p": "bv*[height<=1440]+ba/b[height<=1440]",
     "2160p": "bv*[height<=2160]+ba/b[height<=2160]",
 }
+
+
+def make_download_url(file_id: str) -> str:
+    """Build a /files URL with the filename percent-encoded.
+
+    Filenames can contain '#' (e.g. YouTube '#shorts' titles passed through a
+    filename hint) — unencoded, the extension's fetch treats everything after
+    '#' as a URL fragment and requests a truncated path -> 404.
+    """
+    return f"/files/{quote(file_id, safe='')}"
 
 
 class YtDlpService:
@@ -49,6 +61,40 @@ class YtDlpService:
 
         return hook
 
+    def _base_opts(self) -> dict:
+        """yt-dlp options shared by download() and extract_info().
+
+        One source of truth — extractor_args / cookiefile drift between the
+        two call sites would make /api/info and downloads disagree on
+        signature solving.
+        """
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extractor_args": {
+                "facebook": {"js_runtimes": ["node"]},
+                "youtube": {"js_runtimes": ["node"]},
+            },
+        }
+        if settings.cookies_file and os.path.isfile(settings.cookies_file):
+            opts["cookiefile"] = settings.cookies_file
+        return opts
+
+    def _download_opts(self, format_key: str, outtmpl: str, task_id: str) -> dict:
+        return {
+            **self._base_opts(),
+            "format": FORMAT_MAP.get(format_key, FORMAT_MAP["best"]),
+            "outtmpl": outtmpl,
+            "progress_hooks": [self._make_progress_hook(task_id)],
+            "merge_output_format": "mp4",
+            # windowsfilenames (NOT restrictfilenames): strips only genuinely
+            # problematic chars (<>:"|?* etc.) and caps length.
+            # restrictfilenames force-ASCIIfied every CJK title to
+            # underscores ('_ [id].mp4').
+            "windowsfilenames": True,
+            "trim_file_name": 150,
+        }
+
     async def download(
         self,
         task_id: str,
@@ -65,27 +111,7 @@ class YtDlpService:
                     base = Path(filename_hint).stem
                     outtmpl = str(self.download_dir / f"{base}.%(ext)s")
 
-                opts = {
-                    "format": FORMAT_MAP.get(format_key, FORMAT_MAP["best"]),
-                    "outtmpl": outtmpl,
-                    "progress_hooks": [self._make_progress_hook(task_id)],
-                    "merge_output_format": "mp4",
-                    "quiet": True,
-                    "no_warnings": True,
-                    # Restrict output filenames to a safe ASCII charset and cap
-                    # length — long / special-Unicode titles otherwise fail or
-                    # produce unexpected paths on some filesystems.
-                    "restrictfilenames": True,
-                    "trim_file_name": 150,
-                    "extractor_args": {
-                        "facebook": {"js_runtimes": ["node"]},
-                        "youtube": {"js_runtimes": ["node"]},
-                    },
-                }
-
-                # Use cookies file if configured
-                if settings.cookies_file and os.path.isfile(settings.cookies_file):
-                    opts["cookiefile"] = settings.cookies_file
+                opts = self._download_opts(format_key, outtmpl, task_id)
 
                 loop = asyncio.get_event_loop()
                 result = await asyncio.wait_for(
@@ -100,7 +126,7 @@ class YtDlpService:
                         status="completed",
                         file_path=result,
                         filename=file_id,
-                        download_url=f"/files/{file_id}",
+                        download_url=make_download_url(file_id),
                     )
                 else:
                     self.task_manager.update_task(
@@ -112,11 +138,14 @@ class YtDlpService:
                     task_id, status="failed", error="Download timed out (10 min)"
                 )
             except Exception as e:
-                # Log full detail server-side; expose only a generic message via
-                # the task status (raw yt-dlp errors can contain URLs / paths).
+                # Log full detail server-side; expose only a fixed, caller-safe
+                # message via the task status (raw yt-dlp errors can contain
+                # URLs / paths). safe_download_error maps known error classes
+                # to actionable fixed strings — e.g. expired cookies, the #1
+                # recurring failure, must be distinguishable from fatal errors.
                 log.warning("download failed for task %s: %s", task_id, e)
                 self.task_manager.update_task(
-                    task_id, status="failed", error="Download failed"
+                    task_id, status="failed", error=safe_download_error(e)
                 )
 
     def _do_download(self, opts: dict, url: str) -> Optional[str]:
@@ -127,17 +156,7 @@ class YtDlpService:
         return None
 
     async def extract_info(self, url: str) -> Optional[dict]:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extractor_args": {
-                "facebook": {"js_runtimes": ["node"]},
-                "youtube": {"js_runtimes": ["node"]},
-            },
-        }
-        if settings.cookies_file and os.path.isfile(settings.cookies_file):
-            opts["cookiefile"] = settings.cookies_file
-
+        opts = self._base_opts()
         loop = asyncio.get_event_loop()
         return await asyncio.wait_for(
             loop.run_in_executor(None, self._do_extract_info, opts, url),

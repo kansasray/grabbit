@@ -173,10 +173,14 @@ async function handleDownload({ url, filename, subfolder }) {
   }
 }
 
-function chromeDownload(url, filename) {
+function chromeDownload(url, filename, headers) {
   return new Promise((resolve, reject) => {
+    const options = { url, filename, conflictAction: 'uniquify' };
+    // chrome.downloads supports custom headers for http(s) URLs — used to
+    // send X-API-Key so backend files stream to disk with no buffering.
+    if (headers) options.headers = headers;
     chrome.downloads.download(
-      { url, filename, conflictAction: 'uniquify' },
+      options,
       (downloadId) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
@@ -195,14 +199,11 @@ async function fetchAndDownload(url, filename) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Fetch failed: ${resp.status}`);
   const blob = await resp.blob();
-  const blobUrl = URL.createObjectURL(blob);
-
-  try {
-    const result = await chromeDownload(blobUrl, filename);
-    return result;
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-  }
+  // MV3 service workers have no URL.createObjectURL — a data: URL is the
+  // only way to hand a fetched blob to chrome.downloads. Fine here: this
+  // fallback only serves small IG CDN media, never large videos.
+  const dataUrl = await blobToDataUrl(blob);
+  return chromeDownload(dataUrl, filename);
 }
 
 /**
@@ -222,13 +223,22 @@ function blobToDataUrl(blob) {
 /**
  * Download a backend file. The API key is sent in the X-API-Key header (never
  * in the URL — a query-string key leaks into access logs and browser history).
+ *
+ * Streams via the browser download manager (chrome.downloads supports custom
+ * headers) — NO buffering. The previous fetch→blob→base64 data-URL pipeline
+ * held ~2.4x the file size in service-worker memory and hard-failed above
+ * ~400MB (V8 max string length), breaking large video downloads.
  */
 async function downloadBackendFile(fileUrl, apiKey, downloadPath) {
-  const resp = await fetch(fileUrl, { headers: { 'X-API-Key': apiKey || '' } });
-  if (!resp.ok) throw new Error(`File fetch failed: ${resp.status}`);
-  const blob = await resp.blob();
-  const dataUrl = await blobToDataUrl(blob);
-  return chromeDownload(dataUrl, downloadPath);
+  const headers = [{ name: 'X-API-Key', value: apiKey || '' }];
+  // Cheap HEAD preflight keeps failure detection (404/401 → queue error);
+  // chrome.downloads alone reports HTTP errors only via its own UI.
+  const head = await fetch(fileUrl, {
+    method: 'HEAD',
+    headers: { 'X-API-Key': apiKey || '' },
+  });
+  if (!head.ok) throw new Error(`File fetch failed: ${head.status}`);
+  return chromeDownload(fileUrl, downloadPath, headers);
 }
 
 // ─── Download queue (chrome.storage.session) ───────────────────

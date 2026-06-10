@@ -19,6 +19,16 @@ from app.config import settings
 log = logging.getLogger(__name__)
 
 
+class ObsServiceError(RuntimeError):
+    """Controlled, caller-safe OBS errors.
+
+    The ONLY exception type whose message may be returned to clients
+    (recording router maps it to 409). Messages minted here must never
+    contain paths, hosts, or other internals — a bare RuntimeError from
+    obsws or elsewhere stays behind the generic 502 translator.
+    """
+
+
 class ObsService:
     def __init__(self):
         self._client: Optional[obs.ReqClient] = None
@@ -28,7 +38,7 @@ class ObsService:
     def _client_or_reconnect(self) -> obs.ReqClient:
         if self._client is None:
             if not settings.obs_ws_password:
-                raise RuntimeError(
+                raise ObsServiceError(
                     "obs_ws_password not configured (set GRABBIT_OBS_WS_PASSWORD)"
                 )
             self._client = obs.ReqClient(
@@ -60,9 +70,9 @@ class ObsService:
         try:
             client = self._client_or_reconnect()
             if client.get_record_status().output_active:
-                raise RuntimeError("Recording already active in OBS")
+                raise ObsServiceError("Recording already active in OBS")
             client.start_record()
-        except RuntimeError:
+        except ObsServiceError:
             raise
         except Exception:
             self._drop_client()
@@ -79,9 +89,9 @@ class ObsService:
         try:
             client = self._client_or_reconnect()
             if not client.get_record_status().output_active:
-                raise RuntimeError("No active recording")
+                raise ObsServiceError("No active recording")
             result = client.stop_record()
-        except RuntimeError:
+        except ObsServiceError:
             raise
         except Exception:
             self._drop_client()
@@ -99,7 +109,9 @@ class ObsService:
                 break
             time.sleep(0.1)
         if not src.exists() or src.stat().st_size == 0:
-            raise RuntimeError(f"OBS produced no output file at {src}")
+            # Path stays server-side — ObsServiceError messages reach clients.
+            log.warning("OBS produced no output file at %s", src)
+            raise ObsServiceError("OBS produced no output file")
 
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(started_at or time.time()))
         dest_name = f"recording_{ts}_{recording_id}{src.suffix or '.mp3'}"

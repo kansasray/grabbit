@@ -84,20 +84,76 @@ def test_files_404_for_unknown_file(client):
 
 
 def test_files_path_traversal_is_blocked(client):
-    """A ../-style file_id must not escape download_dir."""
-    # Place a secret file one level above download_dir.
+    """A ../-style file_id must not escape download_dir.
+
+    NOTE: the encoded '/' means this URL never matches the /files/{file_id}
+    route at all (Starlette matches on the decoded path) — the 404 here is
+    route-level defence. The endpoint's own sanitisation is covered by the
+    direct-call test below.
+    """
     parent = settings.download_dir.parent
     secret = parent / "grabbit_secret_outside.txt"
     secret.write_text("top secret")
     try:
         r = client.get("/files/..%2Fgrabbit_secret_outside.txt",
                         headers={"X-API-Key": TEST_API_KEY})
-        # Path().name strips the traversal; the file resolves inside
-        # download_dir and is simply not found -> 404, never 200.
         assert r.status_code == 404
         assert r.content != b"top secret"
     finally:
         secret.unlink(missing_ok=True)
+
+
+def test_files_dotdot_segment_is_blocked(client):
+    """'%2E%2E' decodes to '..' which DOES match the route — the endpoint's
+    own guard must reject it (the parent dir exists, so without the guard
+    this would resolve outside download_dir)."""
+    settings.download_dir.mkdir(parents=True, exist_ok=True)
+    r = client.get("/files/%2E%2E", headers={"X-API-Key": TEST_API_KEY})
+    assert r.status_code == 404
+
+
+async def test_serve_file_sanitises_traversal_names_directly():
+    """Call the endpoint function directly, bypassing route matching, so the
+    sanitisation itself is exercised (the HTTP traversal test above never
+    reaches the function)."""
+    from fastapi import HTTPException
+
+    from app.routers.files import serve_file
+
+    parent = settings.download_dir.parent
+    secret = parent / "grabbit_secret_outside.txt"
+    secret.write_text("top secret")
+    try:
+        for evil in ("../grabbit_secret_outside.txt",
+                     "..\\grabbit_secret_outside.txt",
+                     "..",
+                     ""):
+            with pytest.raises(HTTPException) as exc_info:
+                await serve_file(evil, "ignored")
+            assert exc_info.value.status_code == 404
+    finally:
+        secret.unlink(missing_ok=True)
+
+
+def test_files_serves_filename_containing_hash(client):
+    """Filenames with '#' (e.g. YouTube '#shorts' titles) must be servable
+    via the percent-encoded download_url the backend now produces."""
+    from app.services.ytdlp_service import make_download_url
+
+    settings.download_dir.mkdir(parents=True, exist_ok=True)
+    fname = "Chan_#shorts_best.mp4"
+    fpath = settings.download_dir / fname
+    fpath.write_bytes(b"shorts-bytes")
+    try:
+        url = make_download_url(fname)
+        # The '#' must be encoded — unencoded it becomes a URL fragment and
+        # the fetch requests a truncated path -> 404.
+        assert "#" not in url
+        r = client.get(url, headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 200
+        assert r.content == b"shorts-bytes"
+    finally:
+        fpath.unlink(missing_ok=True)
 
 
 # ── /api/download domain validation (P1) ────────────────────────────────
@@ -163,15 +219,14 @@ def test_info_rejects_disallowed_domain(client):
 
 # ── recording error sanitisation (P2) ───────────────────────────────────
 
-def test_recording_status_error_is_generic(client):
-    """With OBS unreachable (no password configured) the endpoint must return
-    a generic message, not raw obsws exception text."""
+def test_recording_status_unconfigured_is_actionable_409(client):
+    """With no OBS password configured, /status must return the same
+    controlled 409 as /start and /stop (it used to collapse into an opaque
+    502), and the message must not leak paths or hosts."""
     r = client.get("/api/record/status", headers={"X-API-Key": TEST_API_KEY})
-    # Either a controlled 409 (RuntimeError: not configured) or a generic 502.
-    assert r.status_code in (409, 502)
+    assert r.status_code == 409
     detail = r.json()["detail"]
-    if r.status_code == 502:
-        assert detail == "OBS status failed"  # generic, no internals leaked
+    assert detail == "obs_ws_password not configured (set GRABBIT_OBS_WS_PASSWORD)"
 
 
 # ── CORS (P2) ───────────────────────────────────────────────────────────

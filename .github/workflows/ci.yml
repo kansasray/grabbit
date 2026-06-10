@@ -63,3 +63,7 @@ jobs:
           fetch-depth: 0
       - name: gitleaks
         uses: gitleaks/gitleaks-action@v2
+        env:
+          # Required by gitleaks-action v2 — without it the action exits 1
+          # on every pull_request run before scanning anything.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

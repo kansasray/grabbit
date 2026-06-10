@@ -1,6 +1,9 @@
+import json
 from pathlib import Path
-from pydantic import field_validator
-from pydantic_settings import BaseSettings
+from typing import Annotated
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode
 
 _GRABBIT_HOME = Path.home() / "Downloads" / "grabbit"
 
@@ -15,8 +18,13 @@ class Settings(BaseSettings):
     api_key: str
     download_dir: Path = _GRABBIT_HOME / "audio"
     file_ttl_minutes: int = 30
-    max_concurrent_downloads: int = 3
-    allowed_domains: list[str] = [
+    # gt=0: 0 would make the download semaphore deadlock silently (every task
+    # stuck in 'queued' forever); negative crashes Semaphore() at startup.
+    max_concurrent_downloads: int = Field(default=3, gt=0)
+    # NoDecode: pydantic-settings would otherwise JSON-parse list[str] env
+    # vars, crashing at import on the natural comma-separated form. The
+    # _split_list validator below accepts both CSV and a JSON array.
+    allowed_domains: Annotated[list[str], NoDecode] = [
         "instagram.com", "www.instagram.com",
         "youtube.com", "www.youtube.com", "youtu.be",
         "facebook.com", "www.facebook.com", "m.facebook.com",
@@ -28,11 +36,14 @@ class Settings(BaseSettings):
     obs_ws_port: int = 4455
     obs_ws_password: str = ""
 
-    # CORS: the extension's content scripts run on these page origins; the
-    # service worker runs on chrome-extension://<id>. Set GRABBIT_CORS_ORIGINS
-    # (comma-separated) to add the exact chrome-extension://<your-id> origin.
+    # CORS note: all backend fetches come from the extension's service worker /
+    # options page, whose origin is chrome-extension://<id>. Localhost setups
+    # work without CORS because the manifest's host_permissions exempt
+    # extension-context fetches; for any NON-localhost API URL you must set
+    # GRABBIT_CORS_ORIGINS (comma-separated, e.g.
+    # "chrome-extension://abcdefgh...") so the middleware allows that origin.
     # An empty/"*" entry is intentionally NOT honoured — see allowed_cors_origins.
-    cors_origins: list[str] = [
+    cors_origins: Annotated[list[str], NoDecode] = [
         "https://www.instagram.com",
         "https://www.youtube.com",
         "https://www.facebook.com",
@@ -52,10 +63,29 @@ class Settings(BaseSettings):
         """
         return [o for o in self.cors_origins if o and o != "*"]
 
+    @field_validator("allowed_domains", "cors_origins", mode="before")
+    @classmethod
+    def _split_list(cls, v):
+        """Parse list env vars from either CSV or a JSON array.
+
+        ``GRABBIT_CORS_ORIGINS=chrome-extension://abc,https://x.com`` and
+        ``GRABBIT_CORS_ORIGINS=["chrome-extension://abc"]`` both work.
+        """
+        if isinstance(v, str):
+            s = v.strip()
+            if s.startswith("["):
+                return json.loads(s)
+            return [item.strip() for item in s.split(",") if item.strip()]
+        return v
+
     @field_validator("api_key")
     @classmethod
     def _reject_insecure_api_key(cls, v: str) -> str:
-        if v.strip().lower() in _INSECURE_API_KEYS:
+        # Strip first: a padded key (trailing whitespace from a key file)
+        # would otherwise be stored verbatim and never match the header the
+        # browser sends (fetch strips header whitespace) -> blanket 401s.
+        v = v.strip()
+        if v.lower() in _INSECURE_API_KEYS:
             raise ValueError(
                 "GRABBIT_API_KEY is unset or a known-insecure placeholder. "
                 "Set GRABBIT_API_KEY to a unique secret before starting the backend."

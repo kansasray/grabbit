@@ -85,17 +85,20 @@ grabbit/
 **Requirements:**
 - Python 3.13+
 - Node.js (for YouTube signature solving)
-- yt-dlp 2026.2.21+
+- yt-dlp (pinned in `requirements.txt`)
 
 **Install:**
 
 ```bash
 cd backend
 /usr/local/bin/python3.13 -m pip install -r requirements.txt
-/usr/local/bin/python3.13 -m pip install "yt-dlp[default]" yt-dlp-ejs
 ```
 
-**Export browser cookies** (required for YouTube):
+`requirements.txt` pins all dependencies (including `yt-dlp[default]` and
+`yt-dlp-ejs`) — don't install them separately or you may override the pin.
+
+**Export browser cookies** (required for YouTube; also needed for most
+Facebook reels — `Cannot parse data` usually means this file is missing):
 
 ```bash
 /usr/local/bin/python3.13 -m yt_dlp --cookies-from-browser chrome --cookies /tmp/grabbit_cookies.txt --skip-download "https://www.youtube.com"
@@ -103,18 +106,29 @@ cd backend
 
 **Run:**
 
+`GRABBIT_API_KEY` is **required** — the backend refuses to start without it.
+Use a unique secret of at least 16 characters (placeholders like
+`change-me-in-production` are rejected). It can also be read from
+`~/.config/grabbit/api_key` (chmod 600) when starting via `start.sh`.
+
 ```bash
 cd backend
+GRABBIT_API_KEY=your-unique-secret-key-here \
 GRABBIT_COOKIES_FILE=/tmp/grabbit_cookies.txt \
   /usr/local/bin/python3.13 -m uvicorn app.main:app --reload --port 8001
 ```
+
+If the extension talks to the backend on anything other than
+`http://localhost:8001` / `http://127.0.0.1:8001`, also set
+`GRABBIT_CORS_ORIGINS` (comma-separated) to include your extension origin,
+e.g. `GRABBIT_CORS_ORIGINS=chrome-extension://<your-extension-id>`.
 
 ### Extension Settings
 
 | Setting | Default |
 |---------|---------|
 | API URL | `http://localhost:8001` |
-| API Key | `change-me-in-production` |
+| API Key | _(none — must match the backend's `GRABBIT_API_KEY`)_ |
 | Max Batch Size | `100` |
 | YT Quality | `best` |
 

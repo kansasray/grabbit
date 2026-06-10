@@ -6,19 +6,18 @@ export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 export GRABBIT_COOKIES_FILE="/tmp/grabbit_cookies.txt"
 
-# API key MUST be provided by the caller / launchd environment. Never fall back
-# to a hard-coded default — that would start the backend with a public key.
+# API key MUST be provided by the caller / launchd environment, or via the
+# user-owned key file below. NO /tmp fallback: /tmp is world-writable, so any
+# local process could pre-plant a key it knows before launchd starts us.
 if [ -z "${GRABBIT_API_KEY:-}" ]; then
-  for kf in "$HOME/.config/grabbit/api_key" /tmp/grabbit_api_key.txt; do
-    if [ -f "$kf" ]; then
-      export GRABBIT_API_KEY="$(cat "$kf")"
-      break
-    fi
-  done
+  kf="$HOME/.config/grabbit/api_key"
+  if [ -f "$kf" ]; then
+    export GRABBIT_API_KEY="$(cat "$kf")"
+  fi
 fi
 if [ -z "${GRABBIT_API_KEY:-}" ]; then
   echo "FATAL: GRABBIT_API_KEY is not set." >&2
-  echo "Set it in the environment, or write it to ~/.config/grabbit/api_key" >&2
+  echo "Set it in the environment, or write it to ~/.config/grabbit/api_key (chmod 600)" >&2
   exit 1
 fi
 

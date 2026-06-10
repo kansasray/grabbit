@@ -45,6 +45,63 @@ def test_valid_api_key_accepted():
     assert s.api_key == "a-strong-unique-secret-key"
 
 
+def test_padded_api_key_is_stripped():
+    """A key with accidental whitespace (e.g. from a key file) is stored
+    stripped — browsers strip header whitespace, so a padded server-side key
+    would 401 every request."""
+    s = Settings(api_key="  a-strong-unique-secret-key  ", _env_file=None)
+    assert s.api_key == "a-strong-unique-secret-key"
+
+
+def test_whitespace_padded_short_key_rejected():
+    """Length is checked AFTER stripping — 16 chars of mostly whitespace must
+    not pass."""
+    with pytest.raises(ValidationError):
+        Settings(api_key="      abc123      ", _env_file=None)
+
+
+# ── max_concurrent_downloads must be positive ───────────────────────────
+
+@pytest.mark.parametrize("bad_value", [0, -1])
+def test_nonpositive_max_concurrent_downloads_rejected(bad_value):
+    """0 would deadlock the download semaphore silently (every task stuck in
+    'queued' forever); negatives crash Semaphore() at startup."""
+    with pytest.raises(ValidationError):
+        Settings(api_key=TEST_API_KEY, max_concurrent_downloads=bad_value,
+                 _env_file=None)
+
+
+# ── list env vars accept CSV (and JSON) ─────────────────────────────────
+
+def test_cors_origins_env_accepts_comma_separated(monkeypatch):
+    """The documented comma-separated form must work — pydantic-settings'
+    default JSON-only parsing crashed the backend at import."""
+    monkeypatch.setenv(
+        "GRABBIT_CORS_ORIGINS",
+        "chrome-extension://abcdefgh, https://www.youtube.com",
+    )
+    s = Settings(api_key=TEST_API_KEY, _env_file=None)
+    assert s.cors_origins == [
+        "chrome-extension://abcdefgh",
+        "https://www.youtube.com",
+    ]
+
+
+def test_cors_origins_env_accepts_json_array(monkeypatch):
+    """The JSON-array form (pydantic-settings native) keeps working."""
+    monkeypatch.setenv(
+        "GRABBIT_CORS_ORIGINS", '["chrome-extension://abcdefgh"]'
+    )
+    s = Settings(api_key=TEST_API_KEY, _env_file=None)
+    assert s.cors_origins == ["chrome-extension://abcdefgh"]
+
+
+def test_allowed_domains_env_accepts_comma_separated(monkeypatch):
+    monkeypatch.setenv("GRABBIT_ALLOWED_DOMAINS", "example.com,www.example.com")
+    s = Settings(api_key=TEST_API_KEY, _env_file=None)
+    assert s.allowed_domains == ["example.com", "www.example.com"]
+
+
 # ── Domain whitelist / SSRF (P1) ────────────────────────────────────────
 
 @pytest.mark.parametrize(
