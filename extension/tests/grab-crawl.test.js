@@ -27,7 +27,11 @@ function loadSW(pages) {
       get: async () => ({ status: 'complete' }),
       remove: async () => {},
     },
-    scripting: { executeScript: async () => [{ result: pages[tabUrl] }] },
+    scripting: { executeScript: async () => [{ frameId: 0, result: pages[tabUrl] }, ...(pages[tabUrl + '#frames'] || [])] },
+    cookies: { getAll: async ({ url }) => (url.startsWith('https://site.test')
+      ? [{ domain: 'site.test', name: 'sess', value: 'S3CRET', path: '/', secure: true, hostOnly: true },
+         { domain: '.site.test', name: 'bad', value: 'a\tb', path: '/' }]
+      : []) },
     downloads: { download: (opts, cb) => { downloads.push(opts); cb(downloads.length); }, onChanged: ev('dl') },
   };
   const ctx = {
@@ -124,4 +128,56 @@ test('staging copy deleted only after OUR download completes', async () => {
   await ctx.handleDownloadChanged({ id: r1.downloadId, state: { current: 'complete' } });
   assert.equal(backendPosts.length, 1); // only once
   assert.equal(typeof listeners.dl, 'function'); // registered at top level
+});
+
+test('iframe results merge into the page; only top frame drives pagination', async () => {
+  const top = page(1, { nextLinks: [] });
+  const frames = [{ frameId: 7, result: { title: 'player', items: [], streamVideos: 1,
+    streamUrls: [`${O}/hls/a.m3u8`], embeds: [], nextLinks: [`${O}/p9`], blocked: 'HTTP 429' } }];
+  const { ctx, backendPosts, visits } = loadSW({ [`${O}/p1`]: top, [`${O}/p1#frames`]: frames });
+  const r = await ctx.handleGrabPage({ pageUrl: `${O}/p1`, maxPages: 5 });
+  assert.deepEqual(visits, [`${O}/p1`]);            // iframe's link/blocked ignored
+  assert.equal(r.stopReason, '');
+  const sent = backendPosts.filter(p => p.body).map(p => p.body.url);
+  assert.deepEqual(sent, [`${O}/p1`, `${O}/hls/a.m3u8`]);
+});
+
+test('"use my login" off by default: no cookies sent', async () => {
+  const p = page(1, { streamVideos: 1, nextLinks: [] });
+  const { ctx, backendPosts } = loadSW({ [`${O}/p1`]: p });
+  await ctx.handleGrabPage({ pageUrl: `${O}/p1`, maxPages: 1 });
+  const posts = backendPosts.filter(x => x.body);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.cookies, undefined);
+});
+
+test('"use my login" on: only that URL\'s cookies, control-char ones dropped', async () => {
+  const p = page(1, { streamVideos: 1, nextLinks: [], embeds: ['https://www.youtube.com/embed/z'] });
+  const { ctx, backendPosts } = loadSW({ [`${O}/p1`]: p });
+  await ctx.handleGrabPage({ pageUrl: `${O}/p1`, maxPages: 1, useLogin: true });
+  const posts = backendPosts.filter(x => x.body);
+  assert.deepEqual(posts[0].body.cookies, [
+    { domain: 'site.test', name: 'sess', value: 'S3CRET', path: '/', secure: true, hostOnly: true },
+  ]);
+  assert.equal(posts[1].body.url, 'https://www.youtube.com/embed/z');
+  assert.equal(posts[1].body.cookies, undefined); // other site: none of site.test's cookies
+});
+
+test('videos-only skips photos but keeps direct videos and streams', async () => {
+  const p = page(1, { nextLinks: [], streamVideos: 1,
+    items: [{ url: `${O}/a.jpg`, type: 'image' }, { url: `${O}/clip.mp4`, type: 'video' }] });
+  const { ctx, downloads, backendPosts } = loadSW({ [`${O}/p1`]: p });
+  const r = await ctx.handleGrabPage({ pageUrl: `${O}/p1`, maxPages: 1, videosOnly: true });
+  assert.deepEqual(downloads.map(d => d.url), [`${O}/clip.mp4`]);
+  assert.deepEqual(backendPosts.filter(x => x.body).map(x => x.body.url), [`${O}/p1`]);
+  assert.equal(r.success, true);
+});
+
+test('videos-only on a photo-only page reports nothing found', async () => {
+  const p = page(1, { nextLinks: [] });
+  const { ctx, downloads } = loadSW({ [`${O}/p1`]: p });
+  const r = await ctx.handleGrabPage({ pageUrl: `${O}/p1`, maxPages: 1, videosOnly: true });
+  assert.equal(downloads.length, 0);
+  assert.equal(r.success, false);
+  assert.match(r.error, /No downloadable/);
 });

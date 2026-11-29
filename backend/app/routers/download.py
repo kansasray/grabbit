@@ -45,6 +45,7 @@ async def create_download(
         str(req.url),
         req.format.value,
         req.filename_hint,
+        cookies=req.cookies or None,
     )
 
     return DownloadResponse(task_id=task.id, status="queued")

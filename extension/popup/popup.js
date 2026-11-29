@@ -163,6 +163,7 @@ async function startDownload() {
       filenameHint,
       subfolder,
       queueId,
+      useLogin: document.getElementById('use-login').checked,
     });
 
     if (resp && !resp.success) {
@@ -213,7 +214,9 @@ async function startPageGrab(rawUrl) {
   dlBtn.textContent = 'Grabbing…';
   try {
     const maxPages = parseInt(document.getElementById('pages-select').value, 10) || 1;
-    const resp = await chrome.runtime.sendMessage({ action: 'grabPage', pageUrl: rawUrl, queueId, maxPages });
+    const useLogin = document.getElementById('use-login').checked;
+    const videosOnly = document.getElementById('videos-only').checked;
+    const resp = await chrome.runtime.sendMessage({ action: 'grabPage', pageUrl: rawUrl, queueId, maxPages, useLogin, videosOnly });
     if (resp && !resp.success) showError(resp.error || 'Grab failed');
   } catch (err) {
     showError(err.message);

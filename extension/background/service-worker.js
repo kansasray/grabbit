@@ -337,7 +337,7 @@ async function handleDownloadAll({ items, subfolder }) {
  * Initiate a backend download via POST /api/download, then poll for completion.
  * Used for IG Reels, YT videos, or anything requiring yt-dlp.
  */
-async function handleBackendDownload({ pageUrl, format, filenameHint, subfolder, queueId }) {
+async function handleBackendDownload({ pageUrl, format, filenameHint, subfolder, queueId, useLogin }) {
   // Get backend settings
   const settings = await chrome.storage.local.get(['apiBaseUrl', 'apiKey']);
   const apiBase = settings.apiBaseUrl;
@@ -348,6 +348,11 @@ async function handleBackendDownload({ pageUrl, format, filenameHint, subfolder,
   }
 
   const baseUrl = apiBase.replace(/\/$/, '');
+
+  // "Use my login" (popup checkbox, off by default): forward only the cookies
+  // Chrome would send to THIS url. They go to the local backend in this one
+  // request and are never stored by the extension (not in queue/poll state).
+  const cookies = useLogin ? await cookiesForUrl(pageUrl) : null;
 
   // POST /api/download
   const resp = await fetch(`${baseUrl}/api/download`, {
@@ -360,12 +365,14 @@ async function handleBackendDownload({ pageUrl, format, filenameHint, subfolder,
       url: pageUrl,
       format: format || 'best',
       filename_hint: filenameHint || null,
+      ...(cookies && cookies.length ? { cookies } : {}),
     }),
   });
 
   if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`Backend error ${resp.status}: ${body}`);
+    // With cookies attached, never echo the response body into the UI.
+    const body = cookies ? '' : `: ${await resp.text()}`;
+    throw new Error(`Backend error ${resp.status}${body}`);
   }
 
   const data = await resp.json();
@@ -395,6 +402,24 @@ async function handleBackendDownload({ pageUrl, format, filenameHint, subfolder,
   ensureAlarmRunning();
 
   return { success: true, taskId };
+}
+
+/** Cookies Chrome would send to `url`, in the backend's CookieItem shape. */
+async function cookiesForUrl(url) {
+  try {
+    const list = await chrome.cookies.getAll({ url });
+    return list
+      .filter(c => !/[\t\r\n]/.test(c.name + c.value + c.domain + c.path))
+      .slice(0, 300)
+      .map(c => ({
+        domain: c.domain, name: c.name, value: c.value, path: c.path || '/',
+        secure: !!c.secure, hostOnly: !!c.hostOnly,
+        ...(c.expirationDate ? { expirationDate: c.expirationDate } : {}),
+      }));
+  } catch (err) {
+    console.warn('Grabbit SW: could not read cookies:', err.message);
+    return [];
+  }
 }
 
 /**
@@ -502,7 +527,7 @@ const GRAB_MAX_STREAM_JOBS = 30; // yt-dlp jobs per grab (each is a full video d
  * scroll it to trigger lazy-loading, collect <img>/<video>/og:* media URLs,
  * close the tab, then download every item to grabbit/web/<host>/<page>/.
  */
-async function handleGrabPage({ pageUrl, queueId, maxPages }) {
+async function handleGrabPage({ pageUrl, queueId, maxPages, useLogin, videosOnly }) {
   const u = new URL(pageUrl);
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new Error('Only http(s) URLs are supported');
@@ -542,11 +567,14 @@ async function handleGrabPage({ pageUrl, queueId, maxPages }) {
 
       await chrome.tabs.update(tab.id, { url });
       await waitForTabComplete(tab.id, GRAB_LOAD_TIMEOUT_MS);
-      const [injection] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
+      // allFrames: players often live in iframes. Frames we have no host
+      // permission for are skipped by Chrome; the top frame (frameId 0)
+      // decides title / pagination / block detection.
+      const injections = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
         func: collectPageMedia,
       });
-      const page = injection?.result;
+      const page = mergeFrameResults(injections);
       if (!page) { stopReason = 'could not read a page'; break; }
       if (page.blocked) {
         stopReason = `site blocked further access (${page.blocked}) — stopped`;
@@ -568,7 +596,7 @@ async function handleGrabPage({ pageUrl, queueId, maxPages }) {
         if (streamSent.has(target) || streamSent.size >= GRAB_MAX_STREAM_JOBS) continue;
         streamSent.add(target);
         try {
-          await sendStreamToBackend(target, folder, page.title);
+          await sendStreamToBackend(target, folder, page.title, useLogin);
         } catch (err) {
           streamError = err.message;
         }
@@ -582,7 +610,9 @@ async function handleGrabPage({ pageUrl, queueId, maxPages }) {
         if (!visited.has(key) && !queue.includes(key)) queue.push(key);
       }
 
-      const fresh = dedupeMedia(page.items).filter(it => !seenMedia.has(it.url));
+      const fresh = dedupeMedia(page.items)
+        .filter(it => !seenMedia.has(it.url))
+        .filter(it => !videosOnly || it.type === 'video');
       for (const it of fresh) {
         seenMedia.add(it.url);
         const path = `${DOWNLOAD_BASE_DIR}/${folder}/${filenameFromUrl(it.url, fileIndex++, it.type)}`;
@@ -634,15 +664,32 @@ async function handleGrabPage({ pageUrl, queueId, maxPages }) {
   return { success: true, pages: visited.size, downloaded: ok, total: fileIndex, folder, stopReason };
 }
 
+/** Merge per-frame collector results; top frame owns title/links/blocked. */
+function mergeFrameResults(injections) {
+  const frames = (injections || []).filter(i => i && i.result);
+  const top = frames.find(i => i.frameId === 0);
+  if (!top) return null;
+  const page = { ...top.result, items: [], streamUrls: [], embeds: [], streamVideos: 0 };
+  for (const { result: r } of [top, ...frames.filter(f => f !== top)]) {
+    page.items.push(...(r.items || []));
+    page.streamUrls.push(...(r.streamUrls || []));
+    page.embeds.push(...(r.embeds || []));
+    page.streamVideos += r.streamVideos || 0;
+  }
+  page.streamUrls = [...new Set(page.streamUrls)];
+  page.embeds = [...new Set(page.embeds)];
+  return page;
+}
+
 /** Queue one yt-dlp job (own popup row) that lands in the grab's folder. */
-async function sendStreamToBackend(target, folder, pageTitle) {
+async function sendStreamToBackend(target, folder, pageTitle, useLogin) {
   const queueId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   await handleQueueUpdate({
     id: queueId, url: target, status: 'pending', source: 'web', progress: 0,
     filename: `▶ ${(pageTitle || new URL(target).hostname).slice(0, 50)}`,
   });
   try {
-    await handleBackendDownload({ pageUrl: target, format: 'best', filenameHint: null, subfolder: folder, queueId });
+    await handleBackendDownload({ pageUrl: target, format: 'best', filenameHint: null, subfolder: folder, queueId, useLogin: !!useLogin });
   } catch (err) {
     await handleQueueUpdate({ id: queueId, status: 'error', error: err.message });
     throw err;
@@ -711,7 +758,7 @@ async function collectPageMedia() {
     if (window.scrollY + window.innerHeight >= before - 2) break;
   }
   window.scrollTo(0, 0);
-  await sleep(300);
+  await sleep(1500); // let JS players initialise and request their manifest
 
   const abs = (v) => {
     if (!v) return null;
@@ -775,7 +822,17 @@ async function collectPageMedia() {
   }
 
   let streamVideos = 0;
-  for (const v of document.querySelectorAll('video')) {
+  // <video> elements, including ones inside (open) shadow roots — custom
+  // player components often hide the real element there.
+  const allVideos = [];
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.tagName === 'VIDEO') allVideos.push(el);
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
+  };
+  walk(document);
+  for (const v of allVideos) {
     const cands = [v.currentSrc, v.src, ...[...v.querySelectorAll('source')].map(s => s.src)]
       .map(abs).filter(u => u && /^https?:/i.test(u));
     const manifest = cands.find(u => isMediaFile(u, STREAM_EXT));
@@ -794,6 +851,49 @@ async function collectPageMedia() {
     if (isMediaFile(href, IMG_EXT)) push(href, 'image');
     else if (isMediaFile(href, VID_EXT)) push(href, 'video');
     else if (isMediaFile(href, STREAM_EXT)) streamUrls.push(href);
+  }
+
+  // Videos the page actually FETCHED (JS players load media via fetch/XHR
+  // and play it through a blob: URL, so the DOM shows nothing useful).
+  // Manifests → yt-dlp; whole files → direct download. Segment files
+  // (.ts/.m4s) are ignored — their manifest is what matters.
+  for (const e of performance.getEntriesByType('resource')) {
+    const n = e.name;
+    if (isMediaFile(n, STREAM_EXT)) streamUrls.push(n);
+    else if (isMediaFile(n, VID_EXT) && !/[?&](range|bytes)=/i.test(n)) push(n, 'video');
+  }
+
+  // Player configs: JSON-LD VideoObject + media URLs written into inline
+  // <script> JSON (very common for news / CMS players).
+  for (const sc of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try {
+      const stack = [JSON.parse(sc.textContent)];
+      while (stack.length) {
+        const o = stack.pop();
+        if (!o || typeof o !== 'object') continue;
+        if (Array.isArray(o)) { stack.push(...o); continue; }
+        const t = [].concat(o['@type'] || []).join(' ');
+        if (/VideoObject/i.test(t)) {
+          const cu = abs(o.contentUrl);
+          if (cu && isMediaFile(cu, STREAM_EXT)) streamUrls.push(cu);
+          else if (cu && isMediaFile(cu, VID_EXT)) push(cu, 'video');
+          const eu = abs(o.embedUrl);
+          if (eu && /^https?:/i.test(eu)) streamUrls.push(eu); // yt-dlp resolves player pages
+        }
+        stack.push(...Object.values(o));
+      }
+    } catch { /* malformed JSON-LD */ }
+  }
+  const SCRIPT_URL = /https?:\\?\/\\?\/[^"'\s<>\\]+?\.(m3u8|mpd|mp4|webm|mov|m4v)(\?[^"'\s<>\\]*)?(?=["'\s<>\\])/gi;
+  for (const sc of document.querySelectorAll('script:not([src])')) {
+    const text = sc.textContent || '';
+    if (text.length > 2000000) continue;
+    for (const m of text.matchAll(SCRIPT_URL)) {
+      const url = abs(m[0].replace(/\\\//g, '/'));
+      if (!url) continue;
+      if (isMediaFile(url, STREAM_EXT)) streamUrls.push(url);
+      else push(url, 'video');
+    }
   }
 
   // Embedded players (YouTube, Vimeo, …) → each embed URL goes to yt-dlp.

@@ -260,7 +260,7 @@ def test_download_public_mode_accepts_public_page(client, monkeypatch):
 
     calls = []
 
-    async def fake_download(task_id, url, fmt, hint):
+    async def fake_download(task_id, url, fmt, hint, cookies=None):
         calls.append(url)
 
     monkeypatch.setattr(download_router._ytdlp_service, "download", fake_download)
@@ -301,7 +301,7 @@ def test_download_accepts_allowed_domain(client, monkeypatch):
 
     calls = []
 
-    async def fake_download(task_id, url, fmt, hint):
+    async def fake_download(task_id, url, fmt, hint, cookies=None):
         calls.append((task_id, url, fmt, hint))
 
     monkeypatch.setattr(download_router._ytdlp_service, "download", fake_download)
@@ -361,3 +361,51 @@ def test_cors_allows_known_extension_page_origin(client):
         headers={"Origin": "https://www.youtube.com"},
     )
     assert r.headers.get("access-control-allow-origin") == "https://www.youtube.com"
+
+
+# ── "use my login" cookie hand-off ──────────────────────────────────────
+
+_COOKIE = {"domain": ".member.example", "name": "sess", "value": "SECRET-VALUE-123",
+           "path": "/", "secure": True, "hostOnly": False, "expirationDate": 1893456000.5}
+
+
+def test_download_passes_cookies_to_service(client, monkeypatch):
+    from app.routers import download as download_router
+
+    got = {}
+
+    async def fake_download(task_id, url, fmt, hint, cookies=None):
+        got["cookies"] = cookies
+
+    monkeypatch.setattr(download_router._ytdlp_service, "download", fake_download)
+    monkeypatch.setattr(download_router, "is_download_allowed", lambda h: True)
+    r = client.post("/api/download", headers={"X-API-Key": TEST_API_KEY},
+                    json={"url": "https://member.example/v/1", "cookies": [_COOKIE]})
+    assert r.status_code == 202
+    assert [c.name for c in got["cookies"]] == ["sess"]
+    assert "SECRET" not in repr(got["cookies"])  # redacted repr
+
+
+def test_download_without_cookies_passes_none(client, monkeypatch):
+    from app.routers import download as download_router
+
+    got = {}
+
+    async def fake_download(task_id, url, fmt, hint, cookies=None):
+        got["cookies"] = cookies
+
+    monkeypatch.setattr(download_router._ytdlp_service, "download", fake_download)
+    r = client.post("/api/download", headers={"X-API-Key": TEST_API_KEY},
+                    json={"url": "https://www.youtube.com/watch?v=x"})
+    assert r.status_code == 202 and got["cookies"] is None
+
+
+@pytest.mark.parametrize("field", ["value", "name", "domain", "path"])
+def test_cookie_line_injection_rejected_without_echo(client, field):
+    bad = dict(_COOKIE, **{field: "x\tinjected\nevil.example\tTRUE"})
+    if field == "value":
+        bad["value"] = "SECRET-VALUE-123\nx"
+    r = client.post("/api/download", headers={"X-API-Key": TEST_API_KEY},
+                    json={"url": "https://www.youtube.com/watch?v=x", "cookies": [bad]})
+    assert r.status_code == 422
+    assert "SECRET" not in r.text and "injected" not in r.text

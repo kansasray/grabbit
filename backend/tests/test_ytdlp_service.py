@@ -80,3 +80,59 @@ def test_download_and_info_share_base_opts():
 
     assert dl["extractor_args"] == base["extractor_args"]
     assert ("cookiefile" in dl) == ("cookiefile" in base)
+
+
+
+def test_cookie_file_is_private_scoped_and_deleted(monkeypatch, tmp_path):
+    """Login cookies: 0600 Netscape file, domain-scoped, removed afterwards."""
+    import asyncio
+    import os
+    import stat
+
+    from app.models.schemas import CookieItem
+    from app.services.task_manager import TaskManager
+    from app.services.ytdlp_service import YtDlpService
+
+    svc = YtDlpService(tmp_path, TaskManager())
+    seen = {}
+
+    def fake_do_download(opts, url):
+        p = opts["cookiefile"]
+        seen["path"] = p
+        seen["mode"] = stat.S_IMODE(os.stat(p).st_mode)
+        seen["lines"] = open(p, encoding="utf-8").read().splitlines()
+        raise RuntimeError("boom")  # cleanup must happen on failure too
+
+    monkeypatch.setattr(svc, "_do_download", fake_do_download)
+    task = svc.task_manager.create_task("https://member.example/v", "best")
+    cookies = [
+        CookieItem(domain="member.example", name="a", value="1", hostOnly=True, secure=True,
+                   expirationDate=1893456000.9),
+        CookieItem(domain=".member.example", name="b", value="2"),
+        CookieItem(domain="cdn.member.example", name="c", value="3", hostOnly=False),
+    ]
+    asyncio.run(svc.download(task.id, "https://member.example/v", "best", None, cookies=cookies))
+
+    assert seen["mode"] == 0o600
+    assert seen["lines"][0] == "# Netscape HTTP Cookie File"
+    assert seen["lines"][1:] == [
+        "member.example\tFALSE\t/\tTRUE\t1893456000\ta\t1",
+        ".member.example\tTRUE\t/\tFALSE\t0\tb\t2",
+        ".cdn.member.example\tTRUE\t/\tFALSE\t0\tc\t3",
+    ]
+    assert not os.path.exists(seen["path"])
+    assert svc.task_manager.get_task(task.id).status == "failed"
+
+
+def test_cookie_file_overrides_global_cookiefile_only_when_given(monkeypatch, tmp_path):
+    import asyncio
+
+    from app.services.task_manager import TaskManager
+    from app.services.ytdlp_service import YtDlpService
+
+    svc = YtDlpService(tmp_path, TaskManager())
+    seen = {}
+    monkeypatch.setattr(svc, "_do_download", lambda opts, url: seen.update(opts) or None)
+    task = svc.task_manager.create_task("https://x.example/v", "best")
+    asyncio.run(svc.download(task.id, "https://x.example/v", "best", None))
+    assert "grabbit-cookies-" not in str(seen.get("cookiefile", ""))

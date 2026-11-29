@@ -2,6 +2,7 @@
 
 (從 CLAUDE.md「最近變更」搬來的完整條目,新的在上)
 
+- 2026-05-22(摘要):資安 P1/P2 全修 + 71 項 pytest + CI(完整條目見下)。
 - 2026-06-10 (`harden/token-burst-2026-05-22`)：xhigh code review 15 項 findings 全修：
   - CI 修復：conftest 改讀環境實際 GRABBIT_API_KEY（CI env 下 7 測試 401 全紅）；
     gitleaks step 補 `GITHUB_TOKEN`（PR 掃描必失敗）。

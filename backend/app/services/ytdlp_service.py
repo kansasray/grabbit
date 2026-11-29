@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -31,6 +32,32 @@ def make_download_url(file_id: str) -> str:
     '#' as a URL fragment and requests a truncated path -> 404.
     """
     return f"/files/{quote(file_id, safe='')}"
+
+
+def write_cookie_file(cookies: list) -> str:
+    """Write cookies to a private Netscape cookie file; return its path.
+
+    mkstemp creates the file 0600 in the user temp dir. Each cookie keeps its
+    own domain (host-only vs. subdomain flag), so yt-dlp only sends it to the
+    site it belongs to — not to CDNs or redirect targets on other domains.
+    The caller deletes the file when the download ends.
+    """
+    fd, path = tempfile.mkstemp(prefix="grabbit-cookies-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("# Netscape HTTP Cookie File\n")
+            for c in cookies:
+                domain = c.domain
+                if not c.hostOnly and not domain.startswith("."):
+                    domain = "." + domain
+                sub = "FALSE" if c.hostOnly else "TRUE"
+                expiry = str(int(c.expirationDate)) if c.expirationDate else "0"
+                secure = "TRUE" if c.secure else "FALSE"
+                f.write("\t".join([domain, sub, c.path or "/", secure, expiry, c.name, c.value]) + "\n")
+    except BaseException:
+        os.unlink(path)
+        raise
+    return path
 
 
 class YtDlpService:
@@ -105,8 +132,10 @@ class YtDlpService:
         url: str,
         format_key: str,
         filename_hint: Optional[str] = None,
+        cookies: Optional[list] = None,
     ):
         async with self._semaphore:
+            cookie_path = None
             try:
                 self.task_manager.update_task(task_id, status="downloading")
 
@@ -116,6 +145,10 @@ class YtDlpService:
                     outtmpl = str(self.download_dir / f"{base}.%(ext)s")
 
                 opts = self._download_opts(format_key, outtmpl, task_id)
+                if cookies:
+                    # Per-request login cookies replace the global cookies file.
+                    cookie_path = write_cookie_file(cookies)
+                    opts["cookiefile"] = cookie_path
 
                 loop = asyncio.get_event_loop()
                 result = await asyncio.wait_for(
@@ -151,6 +184,12 @@ class YtDlpService:
                 self.task_manager.update_task(
                     task_id, status="failed", error=safe_download_error(e)
                 )
+            finally:
+                if cookie_path:
+                    try:
+                        os.unlink(cookie_path)
+                    except FileNotFoundError:
+                        pass
 
     def _do_download(self, opts: dict, url: str) -> Optional[str]:
         with yt_dlp.YoutubeDL(opts) as ydl:

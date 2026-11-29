@@ -1,7 +1,9 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
@@ -34,6 +36,15 @@ async def periodic_cleanup():
 
 
 app = FastAPI(title="Grabbit API", version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_without_input(request: Request, exc: RequestValidationError):
+    """422 without echoing the submitted values: FastAPI's default puts each
+    offending `input` in the response, which for /api/download can be a login
+    cookie value (shown in the popup / console)."""
+    errors = [{"loc": e.get("loc"), "msg": e.get("msg"), "type": e.get("type")} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 # CORS is restricted to the page origins the extension content scripts run on
 # (plus any chrome-extension://<id> origins added via GRABBIT_CORS_ORIGINS).

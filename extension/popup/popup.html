@@ -29,6 +29,12 @@
         </select>
         <button id="dl-btn" class="primary-btn">Download</button>
       </div>
+      <label class="login-toggle" title="Skip photos; download only videos (direct files + streams via yt-dlp).">
+        <input type="checkbox" id="videos-only"> 只抓影片(略過照片)
+      </label>
+      <label class="login-toggle" title="Off by default. Sends this site's login cookies to your local backend (127.0.0.1) for this download only — needed for members-only videos.">
+        <input type="checkbox" id="use-login"> 用我的登入抓影片
+      </label>
       <div id="form-error" class="form-error" style="display:none"></div>
     </div>
 
