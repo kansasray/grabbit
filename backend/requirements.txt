@@ -2,7 +2,7 @@
 # yt-dlp updates frequently with security/parser fixes — keep it current and at
 # least 2026.2.21 (required for current YouTube signature handling, see CLAUDE.md).
 fastapi==0.115.6
-uvicorn[standard]==0.34.0
+uvicorn[standard]==0.54.0
 # [default] extras are required for full YT functionality and transitively
 # pin yt-dlp-ejs (==0.8.0 for this version) — do NOT add a separate
 # yt-dlp-ejs pin here, it conflicts with the extra's exact requirement.
