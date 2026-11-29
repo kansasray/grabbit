@@ -6,7 +6,7 @@ uvicorn[standard]==0.34.0
 # [default] extras are required for full YT functionality and transitively
 # pin yt-dlp-ejs (==0.8.0 for this version) — do NOT add a separate
 # yt-dlp-ejs pin here, it conflicts with the extra's exact requirement.
-yt-dlp[default]==2026.3.17
+yt-dlp[default]==2026.11.23
 pydantic==2.10.5
 pydantic-settings==2.7.1
 aiofiles==24.1.0
