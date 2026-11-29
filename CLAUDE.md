@@ -1,14 +1,13 @@
 # Grabbit
 
 ## What
-Personal Chrome MV3 extension + FastAPI backend for downloading Instagram and YouTube media. Adds a download button to IG posts/reels/profiles and YT watch/Shorts pages; backend wraps yt-dlp; downloads go to `~/Downloads/grabbit/{ig,yt}/`.
+Personal Chrome MV3 extension + FastAPI backend for downloading Instagram and YouTube media. Adds a download button to IG posts/reels/profiles and YT watch/Shorts pages; backend wraps yt-dlp; downloads go to `~/Downloads/grabbit/{ig,yt,web}/`. Popup 也可貼任意網址:自動抓整頁(含分頁)照片/影片,串流影片交給 yt-dlp。
 
-## 目前狀態 (2026-06-10)
-- 後端 + 擴充功能皆運作中；後端經 launchd / `backend/start.sh` 綁 `127.0.0.1:8001`。
-- 資安健檢已完成 (`security/findings/findings-grabbit.md`)：P0×0、P1×2、P2×5、bug×3。
-- 分支 `harden/token-burst-2026-05-22` 已修完全部 P1/P2 + correctness bug，
-  並通過一輪 xhigh 多 agent code review（15 項 findings 全修，見 2026-06-10 變更），
-  pytest 94 項全綠 + GitHub Actions CI。
+## 目前狀態 (2026-11-30)
+- 後端 launchd `com.grabbit.backend` → `backend/start.sh` 綁 `127.0.0.1:8002`;API key 在 `~/.config/grabbit/api_key`(600)。
+- 擴充功能以「載入未封裝項目」裝在 Chrome 設定檔 Coltrane(Profile 1);改完要在 chrome://extensions 按重新載入。
+- 分支 `harden/token-burst-2026-05-22`(資安加固 + 本輪新功能)尚未 merge 回 main。
+- 測試:pytest 105 項 + `node --test extension/tests/*.test.js` 10 項全綠。
 
 ## Stack
 - Languages: JavaScript (extension), Python 3.13 (backend)
@@ -29,10 +28,10 @@ cd backend
 # API key is now REQUIRED — backend refuses to start without it.
 GRABBIT_API_KEY=your-unique-secret-key \
   GRABBIT_COOKIES_FILE=/tmp/grabbit_cookies.txt \
-  /usr/local/bin/python3.13 -m uvicorn app.main:app --reload --port 8001
+  /usr/local/bin/python3.13 -m uvicorn app.main:app --reload --port 8002
 
 # Extension: chrome://extensions → Developer mode → Load unpacked → extension/
-# Then set API URL=http://localhost:8001 and API Key in extension settings
+# Then set API URL=http://localhost:8002 and API Key in extension settings
 ```
 
 ## Test
@@ -52,33 +51,12 @@ GRABBIT_API_KEY=test-key-0123456789 .venv/bin/python -m pytest  # gitleaks:allow
 - IG carousel posts download all slides at once; download button shows green ✓ when already grabbed but still allows re-download
 - yt-dlp must be ≥ 2026.2.21 to handle current YT signature changes (`requirements.txt` pins 2026.3.17)
 - Node.js required on backend host for YouTube signature solving
+- 後端 staging = `~/Downloads/grabbit/audio/`;擴充功能存好自己那份(chrome.downloads `complete`)後 `DELETE /files/{id}` 清 staging。launchd 後端受 TCC 限制,刪不了別的 app 建的檔(OBS 錄音)→ 409 保留,屬正常
+- `/api/download` 預設接受任意公開網域(`allow_public_domains`),SSRF 防線是 `config.is_public_host`(DNS 解析全為 global IP 才放行)
+- Port 是 **8002**(8001 被 Analogue design-tool API 占用,2026-11-29 改)
+- Popup 貼非 FB/YT 網址 → 擴充功能自己開背景分頁抓 `<img>/<video>/og:*`(`collectPageMedia`),不經後端;每個網域第一次要授權(optional_host_permissions)。blob/HLS 串流影片抓不到,只計數。helper 測試:`node --test extension/tests/web-media.test.js`
 
 ## 最近變更
-- 2026-06-10 (`harden/token-burst-2026-05-22`)：xhigh code review 15 項 findings 全修：
-  - CI 修復：conftest 改讀環境實際 GRABBIT_API_KEY（CI env 下 7 測試 401 全紅）；
-    gitleaks step 補 `GITHUB_TOKEN`（PR 掃描必失敗）。
-  - 下載修復：後端檔案改經 `chrome.downloads` headers **串流**下載
-    （原 data-URL 緩衝 >400MB 必炸）；`fetchAndDownload` fallback 改用
-    `blobToDataUrl`（MV3 SW 無 `createObjectURL`，原 fallback 是死碼）；
-    `download_url` 改 percent-encode（`#shorts` 檔名原本 404）；
-    `restrictfilenames` → `windowsfilenames`（中文標題原本塌成 `_ [id].mp4`）。
-  - 設定修復：`GRABBIT_CORS_ORIGINS` / `GRABBIT_ALLOWED_DOMAINS` 支援逗號分隔
-    （原文件格式會炸啟動）；API key 驗證先 strip（padded key 原本全面 401）；
-    `max_concurrent_downloads` 加 `gt=0`（0 原本無聲死鎖）；auth 改
-    `secrets.compare_digest`。
-  - 安全修復：OBS 錯誤改 `ObsServiceError` 唯一安全通道（原 409 會洩漏伺服器路徑）；
-    `start.sh` 移除 /tmp API key fallback（可被植入）；yt-dlp 錯誤映射為固定
-    安全字串（cookie 過期可診斷，不洩原文）。
-  - 其他：`requirements.txt` 改鎖 `yt-dlp[default]`（transitively 鎖 ejs 0.8.0）；
-    yt-dlp opts 去重（`_base_opts`）；path-traversal 測試補實際覆蓋（原為空測）；
-    README 同步（必填 key、刪已被拒的placeholder）。測試 71 → 94 項。
-- 2026-05-22 (`harden/token-burst-2026-05-22`)：
-  - P1：移除後端預設 API key、改為必填並驗證；`start.sh` 未設 key 即 `exit 1`。
-  - P1：網域白名單改用 `is_allowed_domain` 精確 / 子網域比對，修掉 SSRF 尾綴繞過。
-  - P2：`/files` 只收 `X-API-Key` header；擴充改用 header fetch + data URL 下載。
-  - P2：CORS 收斂為實際頁面 origin；OBS / yt-dlp 錯誤改回通用訊息 (`app/errors.py`)。
-  - P2：`requirements.txt` 鎖版、yt-dlp 提到 2026.3.17。
-  - Bug：`TaskManager` 改用 `threading.Lock` + 快照迭代修競態；`outtmpl` 加 `restrictfilenames`；
-    semaphore 改讀 `max_concurrent_downloads`；移除死設定 `obs_record_output_path`。
-  - 擴充 popup / IG profile injector 的 `innerHTML` 注入加 HTML 轉義 (DOM XSS)。
-  - 新增 `backend/tests/` (71 項 pytest) 與 `.github/workflows/ci.yml`、`.pre-commit-config.yaml`。
+- 2026-11-30:貼任意網址抓整頁照片/影片(含分頁爬取、被擋即停)、串流/內嵌影片交 yt-dlp(後端改收任意公開網域 + 內網 IP 阻擋)、下載完成自動清 staging、修 `/files` HEAD 405(6/10 起所有後端下載都壞)、IG 批次改人類節奏且 429 即停、port 8001→8002。
+- 2026-06-10:xhigh code review 15 項 findings 全修(CI、串流下載、設定解析、安全)。
+- 2026-05-22:資安 P1/P2 全修 + 71 項 pytest + CI。完整內容見 `HISTORY.md`。

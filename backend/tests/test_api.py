@@ -59,6 +59,63 @@ def test_files_rejects_query_string_key(client):
     assert r.status_code == 422
 
 
+def test_files_head_preflight_works(client):
+    """The extension HEAD-preflights /files before chrome.downloads; a 405
+    here silently broke every backend (YT/FB/stream) download."""
+    fpath = settings.download_dir / "head_probe.mp4"
+    fpath.parent.mkdir(parents=True, exist_ok=True)
+    fpath.write_bytes(b"0123456789")
+    try:
+        r = client.head("/files/head_probe.mp4", headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 200
+        assert r.headers["content-length"] == "10"
+        r = client.head("/files/missing.mp4", headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 404
+        r = client.head("/files/head_probe.mp4", headers={"X-API-Key": "nope"})
+        assert r.status_code in (401, 403)
+    finally:
+        fpath.unlink(missing_ok=True)
+
+
+def test_files_delete_removes_staging_copy(client):
+    fpath = settings.download_dir / "staging_probe.mp4"
+    fpath.parent.mkdir(parents=True, exist_ok=True)
+    fpath.write_bytes(b"x")
+    outside = settings.download_dir.parent / "grabbit_delete_outside.txt"
+    outside.write_text("keep")
+    try:
+        r = client.delete("/files/staging_probe.mp4", headers={"X-API-Key": "nope"})
+        assert r.status_code in (401, 403) and fpath.exists()
+        r = client.delete("/files/staging_probe.mp4", headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 204 and not fpath.exists()
+        r = client.delete("/files/staging_probe.mp4", headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 404
+        # traversal never escapes download_dir
+        r = client.delete("/files/..%2Fgrabbit_delete_outside.txt", headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 404 and outside.exists()
+    finally:
+        fpath.unlink(missing_ok=True)
+        outside.unlink(missing_ok=True)
+
+
+def test_files_delete_permission_error_is_409(client, monkeypatch):
+    fpath = settings.download_dir / "tcc_probe.mp4"
+    fpath.parent.mkdir(parents=True, exist_ok=True)
+    fpath.write_bytes(b"x")
+
+    def deny(self, missing_ok=False):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(Path, "unlink", deny)
+    try:
+        r = client.delete("/files/tcc_probe.mp4", headers={"X-API-Key": TEST_API_KEY})
+        assert r.status_code == 409
+        assert "/Users" not in r.text and "tcc_probe" not in r.text
+    finally:
+        monkeypatch.undo()
+        fpath.unlink(missing_ok=True)
+
+
 def test_files_rejects_wrong_header_key(client):
     r = client.get("/files/anything.mp4", headers={"X-API-Key": "nope"})
     assert r.status_code == 401
@@ -158,7 +215,63 @@ def test_files_serves_filename_containing_hash(client):
 
 # ── /api/download domain validation (P1) ────────────────────────────────
 
-def test_download_rejects_disallowed_domain(client):
+@pytest.fixture
+def whitelist_only(monkeypatch):
+    """Whitelist-only mode (GRABBIT_ALLOW_PUBLIC_DOMAINS=false) — the
+    look-alike-domain tests below are about the whitelist matcher."""
+    monkeypatch.setattr(settings, "allow_public_domains", False)
+
+
+def _fake_dns(monkeypatch, mapping):
+    import socket
+
+    def fake_getaddrinfo(host, *a, **kw):
+        if host not in mapping:
+            raise socket.gaierror("no such host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in mapping[host]]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost:8002/files/x",
+    "http://127.0.0.1/admin",
+    "http://internal.test/",          # resolves to 10.0.0.5
+    "http://metadata.test/latest",    # resolves to 169.254.169.254
+    "http://mixed.test/",             # one public + one private address
+    "http://[::1]/",
+    "http://nxdomain.test/",          # does not resolve
+])
+def test_download_public_mode_blocks_internal_hosts(client, monkeypatch, url):
+    _fake_dns(monkeypatch, {
+        "internal.test": ["10.0.0.5"],
+        "metadata.test": ["169.254.169.254"],
+        "mixed.test": ["93.184.215.14", "192.168.1.10"],
+        "127.0.0.1": ["127.0.0.1"],
+        "::1": ["::1"],
+    })
+    r = client.post("/api/download", headers={"X-API-Key": TEST_API_KEY},
+                    json={"url": url, "format": "best"})
+    assert r.status_code == 400, url
+
+
+def test_download_public_mode_accepts_public_page(client, monkeypatch):
+    from app.routers import download as download_router
+
+    calls = []
+
+    async def fake_download(task_id, url, fmt, hint):
+        calls.append(url)
+
+    monkeypatch.setattr(download_router._ytdlp_service, "download", fake_download)
+    _fake_dns(monkeypatch, {"news.example": ["93.184.215.14"]})
+    r = client.post("/api/download", headers={"X-API-Key": TEST_API_KEY},
+                    json={"url": "https://news.example/story/1", "format": "best"})
+    assert r.status_code == 202
+    assert calls == ["https://news.example/story/1"]
+
+
+def test_download_rejects_disallowed_domain(client, whitelist_only):
     """An attacker look-alike domain must be rejected by the endpoint."""
     r = client.post(
         "/api/download",
@@ -169,7 +282,7 @@ def test_download_rejects_disallowed_domain(client):
     assert "not allowed" in r.json()["detail"].lower()
 
 
-def test_download_rejects_subdomain_suffix_trick(client):
+def test_download_rejects_subdomain_suffix_trick(client, whitelist_only):
     r = client.post(
         "/api/download",
         headers={"X-API-Key": TEST_API_KEY},
@@ -208,7 +321,7 @@ def test_download_accepts_allowed_domain(client, monkeypatch):
     assert calls[0][1] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
-def test_info_rejects_disallowed_domain(client):
+def test_info_rejects_disallowed_domain(client, whitelist_only):
     r = client.post(
         "/api/info",
         headers={"X-API-Key": TEST_API_KEY},

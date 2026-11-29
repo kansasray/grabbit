@@ -30,4 +30,4 @@ done
 
 cd /Users/kansasray/claude/grabbit/backend
 
-exec /usr/local/bin/python3.13 -m uvicorn app.main:app --host 127.0.0.1 --port 8001
+exec /usr/local/bin/python3.13 -m uvicorn app.main:app --host 127.0.0.1 --port 8002

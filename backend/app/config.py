@@ -1,4 +1,6 @@
+import ipaddress
 import json
+import socket
 from pathlib import Path
 from typing import Annotated
 
@@ -30,6 +32,12 @@ class Settings(BaseSettings):
         "facebook.com", "www.facebook.com", "m.facebook.com",
         "web.facebook.com",
     ]
+    # Beyond allowed_domains, also accept ANY public host (the "grab streaming
+    # videos from any page" feature hands arbitrary page URLs to yt-dlp).
+    # SSRF guard: the host must resolve ONLY to public IPs — loopback, private,
+    # link-local, reserved etc. are always refused (see is_public_host).
+    # Set GRABBIT_ALLOW_PUBLIC_DOMAINS=false to fall back to the whitelist only.
+    allow_public_domains: bool = True
     cookies_file: str = ""
 
     obs_ws_host: str = "localhost"
@@ -117,3 +125,42 @@ def is_allowed_domain(hostname: str) -> bool:
         if host == dom or host.endswith("." + dom):
             return True
     return False
+
+
+def is_public_host(hostname: str) -> bool:
+    """True only if ``hostname`` resolves, and every address it resolves to is
+    a globally routable unicast IP. Blocks localhost, 127/8, 10/8, 172.16/12,
+    192.168/16, 169.254/16 (cloud metadata), ::1, fc00::/7, fe80::/10, etc.
+
+    Residual risk (accepted, documented): yt-dlp re-resolves and follows HTTP
+    redirects itself, so a public page could still redirect it inward. The
+    backend only listens on 127.0.0.1 and requires the API key.
+    """
+    if not hostname:
+        return False
+    host = hostname.lower().rstrip(".").strip("[]")
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            return False
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return True
+
+
+def is_download_allowed(hostname: str) -> bool:
+    """Whitelisted domain, or (if enabled) any host resolving to public IPs."""
+    if is_allowed_domain(hostname):
+        return True
+    return settings.allow_public_domains and is_public_host(hostname)

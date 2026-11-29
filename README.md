@@ -115,11 +115,11 @@ Use a unique secret of at least 16 characters (placeholders like
 cd backend
 GRABBIT_API_KEY=your-unique-secret-key-here \
 GRABBIT_COOKIES_FILE=/tmp/grabbit_cookies.txt \
-  /usr/local/bin/python3.13 -m uvicorn app.main:app --reload --port 8001
+  /usr/local/bin/python3.13 -m uvicorn app.main:app --reload --port 8002
 ```
 
 If the extension talks to the backend on anything other than
-`http://localhost:8001` / `http://127.0.0.1:8001`, also set
+`http://localhost:8002` / `http://127.0.0.1:8002`, also set
 `GRABBIT_CORS_ORIGINS` (comma-separated) to include your extension origin,
 e.g. `GRABBIT_CORS_ORIGINS=chrome-extension://<your-extension-id>`.
 
@@ -127,7 +127,7 @@ e.g. `GRABBIT_CORS_ORIGINS=chrome-extension://<your-extension-id>`.
 
 | Setting | Default |
 |---------|---------|
-| API URL | `http://localhost:8001` |
+| API URL | `http://localhost:8002` |
 | API Key | _(none — must match the backend's `GRABBIT_API_KEY`)_ |
 | Max Batch Size | `100` |
 | YT Quality | `best` |

@@ -91,6 +91,10 @@ class YtDlpService:
             # problematic chars (<>:"|?* etc.) and caps length.
             # restrictfilenames force-ASCIIfied every CJK title to
             # underscores ('_ [id].mp4').
+            # One task = one file: a YT watch URL with &list= gets just that
+            # video; a generic multi-video page gets its first video.
+            "noplaylist": True,
+            "playlist_items": "1",
             "windowsfilenames": True,
             "trim_file_name": 150,
         }
@@ -151,7 +155,14 @@ class YtDlpService:
     def _do_download(self, opts: dict, url: str) -> Optional[str]:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            if info and info.get("entries") is not None:
+                # Generic pages with several videos come back as a playlist;
+                # opts limit it to the first item (one task = one file).
+                info = next((e for e in info["entries"] if e), None)
             if info:
+                downloads = info.get("requested_downloads") or []
+                if downloads and downloads[0].get("filepath"):
+                    return downloads[0]["filepath"]
                 return ydl.prepare_filename(info)
         return None
 

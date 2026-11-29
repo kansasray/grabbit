@@ -2,9 +2,10 @@ import logging
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from app.auth import verify_api_key
-from app.config import is_allowed_domain
+from app.config import is_download_allowed
 from app.models.schemas import DownloadRequest, DownloadResponse, InfoRequest, InfoResponse, TaskStatus
 from app.services.task_manager import TaskManager
 from app.services.ytdlp_service import YtDlpService
@@ -30,9 +31,10 @@ async def create_download(
     background_tasks: BackgroundTasks,
     _: str = Depends(verify_api_key),
 ):
-    # Validate domain (exact / subdomain match — no endswith bypass)
+    # Whitelist (exact / subdomain match) or a host resolving only to public
+    # IPs — see config.is_download_allowed. DNS lookup runs off the event loop.
     hostname = urlparse(str(req.url)).hostname or ""
-    if not is_allowed_domain(hostname):
+    if not await run_in_threadpool(is_download_allowed, hostname):
         raise HTTPException(status_code=400, detail=f"Domain not allowed: {hostname}")
 
     task = _task_manager.create_task(str(req.url), req.format.value)
@@ -54,7 +56,7 @@ async def get_info(
     _: str = Depends(verify_api_key),
 ):
     hostname = urlparse(str(req.url)).hostname or ""
-    if not is_allowed_domain(hostname):
+    if not await run_in_threadpool(is_download_allowed, hostname):
         raise HTTPException(status_code=400, detail=f"Domain not allowed: {hostname}")
 
     try:

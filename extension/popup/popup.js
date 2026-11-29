@@ -48,7 +48,7 @@ function renderQueue(items) {
     const icon = STATUS_ICONS[item.status] || '';
     const label = escapeHtml(STATUS_LABELS[item.status] || item.status);
     const name = escapeHtml(item.filename || item.url?.substring(0, 40) || 'Unknown');
-    const sourceMap = { yt: 'YT', fb: 'FB', ig: 'IG' };
+    const sourceMap = { yt: 'YT', fb: 'FB', ig: 'IG', web: 'WEB' };
     const source = sourceMap[item.source] || 'IG';
     const statusClass = escapeHtml(item.status || '');
     const sourceClass = escapeHtml(item.source || 'ig');
@@ -139,9 +139,7 @@ async function startDownload() {
 
   const source = detectSource(rawUrl);
   if (!source) {
-    errorEl.textContent = 'Unsupported URL — paste a Facebook or YouTube link';
-    errorEl.style.display = 'block';
-    return;
+    return startPageGrab(rawUrl);
   }
 
   const format = document.getElementById('format-select').value;
@@ -177,6 +175,48 @@ async function startDownload() {
   } catch (err) {
     errorEl.textContent = err.message;
     errorEl.style.display = 'block';
+  } finally {
+    dlBtn.disabled = false;
+    dlBtn.textContent = 'Download';
+    refreshQueue();
+  }
+}
+
+// Any other http(s) URL → open it in a background tab, collect every
+// photo/video on the page and download them (service worker: grabPage).
+async function startPageGrab(rawUrl) {
+  const input = document.getElementById('url-input');
+  const errorEl = document.getElementById('form-error');
+  const dlBtn = document.getElementById('dl-btn');
+  const showError = (msg) => { errorEl.textContent = msg; errorEl.style.display = 'block'; };
+
+  let u;
+  try { u = new URL(rawUrl); } catch { return showError('Invalid URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return showError('Only http(s) URLs are supported');
+
+  // Must be the first await: permissions.request needs the click's user gesture.
+  let granted = false;
+  try {
+    granted = await chrome.permissions.request({ origins: [`${u.origin}/*`] });
+  } catch (err) {
+    return showError(err.message);
+  }
+  if (!granted) return showError(`Access to ${u.hostname} was not allowed`);
+
+  const queueId = `page-${Date.now()}`;
+  await chrome.runtime.sendMessage({
+    action: 'queueUpdate',
+    item: { id: queueId, url: rawUrl, filename: u.hostname, status: 'pending', source: 'web', progress: 0 },
+  });
+  input.value = '';
+  dlBtn.disabled = true;
+  dlBtn.textContent = 'Grabbing…';
+  try {
+    const maxPages = parseInt(document.getElementById('pages-select').value, 10) || 1;
+    const resp = await chrome.runtime.sendMessage({ action: 'grabPage', pageUrl: rawUrl, queueId, maxPages });
+    if (resp && !resp.success) showError(resp.error || 'Grab failed');
+  } catch (err) {
+    showError(err.message);
   } finally {
     dlBtn.disabled = false;
     dlBtn.textContent = 'Download';
