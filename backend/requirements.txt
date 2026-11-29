@@ -8,6 +8,6 @@ uvicorn[standard]==0.34.0
 # yt-dlp-ejs pin here, it conflicts with the extra's exact requirement.
 yt-dlp[default]==2026.3.17
 pydantic==2.10.5
-pydantic-settings==2.7.1
+pydantic-settings==2.16.3
 aiofiles==24.1.0
 obsws-python==1.7.2
