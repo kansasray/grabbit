@@ -1,5 +1,19 @@
 // Grabbit popup — download queue display
 
+/**
+ * Escape a string for safe interpolation into innerHTML.
+ * Queue items carry a filename derived from the (uploader-controlled) video
+ * title and an error message — neither may be trusted as markup.
+ */
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 const STATUS_LABELS = {
   pending: 'Pending',
   downloading: 'Downloading',
@@ -28,28 +42,35 @@ function renderQueue(items) {
   clearBtn.style.display = hasFinished ? 'block' : 'none';
 
   container.innerHTML = items.slice().reverse().map(item => {
+    // icon/label/source come from fixed maps (with an untrusted status
+    // fallback); name and error are uploader-controlled. Escape every value
+    // interpolated into innerHTML — see escapeHtml above.
     const icon = STATUS_ICONS[item.status] || '';
-    const label = STATUS_LABELS[item.status] || item.status;
-    const name = item.filename || item.url?.substring(0, 40) || 'Unknown';
-    const sourceMap = { yt: 'YT', fb: 'FB', ig: 'IG' };
+    const label = escapeHtml(STATUS_LABELS[item.status] || item.status);
+    const name = escapeHtml(item.filename || item.url?.substring(0, 40) || 'Unknown');
+    const sourceMap = { yt: 'YT', fb: 'FB', ig: 'IG', web: 'WEB' };
     const source = sourceMap[item.source] || 'IG';
+    const statusClass = escapeHtml(item.status || '');
+    const sourceClass = escapeHtml(item.source || 'ig');
 
     let progressBar = '';
     if (item.status === 'downloading' && item.progress != null) {
-      progressBar = `<div class="progress-bar"><div class="progress-fill" style="width:${item.progress}%"></div></div>`;
+      // Clamp to a numeric 0-100 so it can't break out of the style attribute.
+      const pct = Math.max(0, Math.min(100, Number(item.progress) || 0));
+      progressBar = `<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>`;
     }
 
     let errorMsg = '';
     if (item.status === 'error' && item.error) {
-      errorMsg = `<div class="queue-error">${item.error}</div>`;
+      errorMsg = `<div class="queue-error">${escapeHtml(item.error)}</div>`;
     }
 
     return `
-      <div class="queue-item queue-${item.status}">
+      <div class="queue-item queue-${statusClass}">
         <div class="queue-row">
           <span class="queue-icon">${icon}</span>
           <span class="queue-filename" title="${name}">${name}</span>
-          <span class="queue-source source-${item.source || 'ig'}">${source}</span>
+          <span class="queue-source source-${sourceClass}">${source}</span>
         </div>
         ${progressBar}
         ${errorMsg}
@@ -118,9 +139,7 @@ async function startDownload() {
 
   const source = detectSource(rawUrl);
   if (!source) {
-    errorEl.textContent = 'Unsupported URL — paste a Facebook or YouTube link';
-    errorEl.style.display = 'block';
-    return;
+    return startPageGrab(rawUrl);
   }
 
   const format = document.getElementById('format-select').value;
@@ -156,6 +175,48 @@ async function startDownload() {
   } catch (err) {
     errorEl.textContent = err.message;
     errorEl.style.display = 'block';
+  } finally {
+    dlBtn.disabled = false;
+    dlBtn.textContent = 'Download';
+    refreshQueue();
+  }
+}
+
+// Any other http(s) URL → open it in a background tab, collect every
+// photo/video on the page and download them (service worker: grabPage).
+async function startPageGrab(rawUrl) {
+  const input = document.getElementById('url-input');
+  const errorEl = document.getElementById('form-error');
+  const dlBtn = document.getElementById('dl-btn');
+  const showError = (msg) => { errorEl.textContent = msg; errorEl.style.display = 'block'; };
+
+  let u;
+  try { u = new URL(rawUrl); } catch { return showError('Invalid URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return showError('Only http(s) URLs are supported');
+
+  // Must be the first await: permissions.request needs the click's user gesture.
+  let granted = false;
+  try {
+    granted = await chrome.permissions.request({ origins: [`${u.origin}/*`] });
+  } catch (err) {
+    return showError(err.message);
+  }
+  if (!granted) return showError(`Access to ${u.hostname} was not allowed`);
+
+  const queueId = `page-${Date.now()}`;
+  await chrome.runtime.sendMessage({
+    action: 'queueUpdate',
+    item: { id: queueId, url: rawUrl, filename: u.hostname, status: 'pending', source: 'web', progress: 0 },
+  });
+  input.value = '';
+  dlBtn.disabled = true;
+  dlBtn.textContent = 'Grabbing…';
+  try {
+    const maxPages = parseInt(document.getElementById('pages-select').value, 10) || 1;
+    const resp = await chrome.runtime.sendMessage({ action: 'grabPage', pageUrl: rawUrl, queueId, maxPages });
+    if (resp && !resp.success) showError(resp.error || 'Grab failed');
+  } catch (err) {
+    showError(err.message);
   } finally {
     dlBtn.disabled = false;
     dlBtn.textContent = 'Download';

@@ -1,7 +1,13 @@
-fastapi>=0.109.0
-uvicorn[standard]>=0.27.0
-yt-dlp>=2025.1.0
-pydantic>=2.5.0
-pydantic-settings>=2.1.0
-aiofiles>=23.2.0
-obsws-python>=1.7.0
+# Pinned for reproducible installs. Bump deliberately and re-run `pip-audit`.
+# yt-dlp updates frequently with security/parser fixes — keep it current and at
+# least 2026.2.21 (required for current YouTube signature handling, see CLAUDE.md).
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+# [default] extras are required for full YT functionality and transitively
+# pin yt-dlp-ejs (==0.8.0 for this version) — do NOT add a separate
+# yt-dlp-ejs pin here, it conflicts with the extra's exact requirement.
+yt-dlp[default]==2026.3.17
+pydantic==2.10.5
+pydantic-settings==2.7.1
+aiofiles==24.1.0
+obsws-python==1.7.2

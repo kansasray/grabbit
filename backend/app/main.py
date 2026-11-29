@@ -35,9 +35,13 @@ async def periodic_cleanup():
 
 app = FastAPI(title="Grabbit API", version="0.1.0", lifespan=lifespan)
 
+# CORS is restricted to the page origins the extension content scripts run on
+# (plus any chrome-extension://<id> origins added via GRABBIT_CORS_ORIGINS).
+# A wildcard "*" is never used — the API authenticates with a static key, so an
+# open CORS policy would let any website drive downloads on the user's machine.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Extension sends Origin: chrome-extension://...
+    allow_origins=settings.allowed_cors_origins,
     allow_methods=["GET", "POST"],
     allow_headers=["X-API-Key", "Content-Type"],
 )

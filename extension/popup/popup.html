@@ -12,7 +12,7 @@
     </header>
 
     <div id="url-form">
-      <input type="text" id="url-input" placeholder="Paste Facebook / YouTube URL…" spellcheck="false">
+      <input type="text" id="url-input" placeholder="Paste any URL (FB/YT video, or any page for all photos/videos)…" spellcheck="false">
       <input type="text" id="filename-input" placeholder="Filename (optional)" spellcheck="false" style="margin-top:6px">
       <div class="form-row">
         <select id="format-select">
@@ -20,6 +20,12 @@
           <option value="1080p">1080p</option>
           <option value="720p">720p</option>
           <option value="bestaudio">Audio only</option>
+        </select>
+        <select id="pages-select" title="Pages to follow (other URLs only)">
+          <option value="1">This page</option>
+          <option value="5">+ next pages (≤5)</option>
+          <option value="20" selected>+ next pages (≤20)</option>
+          <option value="50">+ next pages (≤50)</option>
         </select>
         <button id="dl-btn" class="primary-btn">Download</button>
       </div>

@@ -1,12 +1,16 @@
+import logging
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from app.auth import verify_api_key
-from app.config import settings
+from app.config import is_download_allowed
 from app.models.schemas import DownloadRequest, DownloadResponse, InfoRequest, InfoResponse, TaskStatus
 from app.services.task_manager import TaskManager
 from app.services.ytdlp_service import YtDlpService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["download"])
 
@@ -27,10 +31,10 @@ async def create_download(
     background_tasks: BackgroundTasks,
     _: str = Depends(verify_api_key),
 ):
-    # Validate domain
-    parsed = urlparse(str(req.url))
-    hostname = parsed.hostname or ""
-    if not any(hostname.endswith(d) for d in settings.allowed_domains):
+    # Whitelist (exact / subdomain match) or a host resolving only to public
+    # IPs — see config.is_download_allowed. DNS lookup runs off the event loop.
+    hostname = urlparse(str(req.url)).hostname or ""
+    if not await run_in_threadpool(is_download_allowed, hostname):
         raise HTTPException(status_code=400, detail=f"Domain not allowed: {hostname}")
 
     task = _task_manager.create_task(str(req.url), req.format.value)
@@ -51,15 +55,16 @@ async def get_info(
     req: InfoRequest,
     _: str = Depends(verify_api_key),
 ):
-    parsed = urlparse(str(req.url))
-    hostname = parsed.hostname or ""
-    if not any(hostname.endswith(d) for d in settings.allowed_domains):
+    hostname = urlparse(str(req.url)).hostname or ""
+    if not await run_in_threadpool(is_download_allowed, hostname):
         raise HTTPException(status_code=400, detail=f"Domain not allowed: {hostname}")
 
     try:
         result = await _ytdlp_service.extract_info(str(req.url))
     except Exception as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        # Log full detail server-side; return a generic message to the caller.
+        logger.warning("extract_info failed for %s: %s", hostname, e)
+        raise HTTPException(status_code=422, detail="Could not extract video info")
 
     if not result:
         raise HTTPException(status_code=404, detail="Could not extract video info")

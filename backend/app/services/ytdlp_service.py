@@ -1,12 +1,17 @@
 import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import yt_dlp
 
 from app.config import settings
+from app.errors import safe_download_error
 from app.services.task_manager import TaskManager
+
+log = logging.getLogger(__name__)
 
 FORMAT_MAP = {
     "best": "bv*+ba/b",
@@ -18,11 +23,22 @@ FORMAT_MAP = {
 }
 
 
+def make_download_url(file_id: str) -> str:
+    """Build a /files URL with the filename percent-encoded.
+
+    Filenames can contain '#' (e.g. YouTube '#shorts' titles passed through a
+    filename hint) — unencoded, the extension's fetch treats everything after
+    '#' as a URL fragment and requests a truncated path -> 404.
+    """
+    return f"/files/{quote(file_id, safe='')}"
+
+
 class YtDlpService:
     def __init__(self, download_dir: Path, task_manager: TaskManager):
         self.download_dir = download_dir
         self.task_manager = task_manager
-        self._semaphore = asyncio.Semaphore(3)
+        # Honour the configured concurrency limit instead of a hard-coded 3.
+        self._semaphore = asyncio.Semaphore(settings.max_concurrent_downloads)
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
     def _make_progress_hook(self, task_id: str):
@@ -45,6 +61,44 @@ class YtDlpService:
 
         return hook
 
+    def _base_opts(self) -> dict:
+        """yt-dlp options shared by download() and extract_info().
+
+        One source of truth — extractor_args / cookiefile drift between the
+        two call sites would make /api/info and downloads disagree on
+        signature solving.
+        """
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extractor_args": {
+                "facebook": {"js_runtimes": ["node"]},
+                "youtube": {"js_runtimes": ["node"]},
+            },
+        }
+        if settings.cookies_file and os.path.isfile(settings.cookies_file):
+            opts["cookiefile"] = settings.cookies_file
+        return opts
+
+    def _download_opts(self, format_key: str, outtmpl: str, task_id: str) -> dict:
+        return {
+            **self._base_opts(),
+            "format": FORMAT_MAP.get(format_key, FORMAT_MAP["best"]),
+            "outtmpl": outtmpl,
+            "progress_hooks": [self._make_progress_hook(task_id)],
+            "merge_output_format": "mp4",
+            # windowsfilenames (NOT restrictfilenames): strips only genuinely
+            # problematic chars (<>:"|?* etc.) and caps length.
+            # restrictfilenames force-ASCIIfied every CJK title to
+            # underscores ('_ [id].mp4').
+            # One task = one file: a YT watch URL with &list= gets just that
+            # video; a generic multi-video page gets its first video.
+            "noplaylist": True,
+            "playlist_items": "1",
+            "windowsfilenames": True,
+            "trim_file_name": 150,
+        }
+
     async def download(
         self,
         task_id: str,
@@ -61,22 +115,7 @@ class YtDlpService:
                     base = Path(filename_hint).stem
                     outtmpl = str(self.download_dir / f"{base}.%(ext)s")
 
-                opts = {
-                    "format": FORMAT_MAP.get(format_key, FORMAT_MAP["best"]),
-                    "outtmpl": outtmpl,
-                    "progress_hooks": [self._make_progress_hook(task_id)],
-                    "merge_output_format": "mp4",
-                    "quiet": True,
-                    "no_warnings": True,
-                    "extractor_args": {
-                        "facebook": {"js_runtimes": ["node"]},
-                        "youtube": {"js_runtimes": ["node"]},
-                    },
-                }
-
-                # Use cookies file if configured
-                if settings.cookies_file and os.path.isfile(settings.cookies_file):
-                    opts["cookiefile"] = settings.cookies_file
+                opts = self._download_opts(format_key, outtmpl, task_id)
 
                 loop = asyncio.get_event_loop()
                 result = await asyncio.wait_for(
@@ -91,7 +130,7 @@ class YtDlpService:
                         status="completed",
                         file_path=result,
                         filename=file_id,
-                        download_url=f"/files/{file_id}",
+                        download_url=make_download_url(file_id),
                     )
                 else:
                     self.task_manager.update_task(
@@ -103,29 +142,32 @@ class YtDlpService:
                     task_id, status="failed", error="Download timed out (10 min)"
                 )
             except Exception as e:
+                # Log full detail server-side; expose only a fixed, caller-safe
+                # message via the task status (raw yt-dlp errors can contain
+                # URLs / paths). safe_download_error maps known error classes
+                # to actionable fixed strings — e.g. expired cookies, the #1
+                # recurring failure, must be distinguishable from fatal errors.
+                log.warning("download failed for task %s: %s", task_id, e)
                 self.task_manager.update_task(
-                    task_id, status="failed", error=str(e)
+                    task_id, status="failed", error=safe_download_error(e)
                 )
 
     def _do_download(self, opts: dict, url: str) -> Optional[str]:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            if info and info.get("entries") is not None:
+                # Generic pages with several videos come back as a playlist;
+                # opts limit it to the first item (one task = one file).
+                info = next((e for e in info["entries"] if e), None)
             if info:
+                downloads = info.get("requested_downloads") or []
+                if downloads and downloads[0].get("filepath"):
+                    return downloads[0]["filepath"]
                 return ydl.prepare_filename(info)
         return None
 
     async def extract_info(self, url: str) -> Optional[dict]:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extractor_args": {
-                "facebook": {"js_runtimes": ["node"]},
-                "youtube": {"js_runtimes": ["node"]},
-            },
-        }
-        if settings.cookies_file and os.path.isfile(settings.cookies_file):
-            opts["cookiefile"] = settings.cookies_file
-
+        opts = self._base_opts()
         loop = asyncio.get_event_loop()
         return await asyncio.wait_for(
             loop.run_in_executor(None, self._do_extract_info, opts, url),

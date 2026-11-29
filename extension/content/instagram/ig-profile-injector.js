@@ -76,7 +76,9 @@ async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage
   let cursor = null;
   let totalCollected = 0;
   const PER_PAGE = 33;
-  const PAGE_DELAY = 1500;
+  // Human-paced: 4–9 s between feed pages (was a fixed 1.5 s — a rhythm no
+  // person produces, and the main reason IG flagged batch runs as a bot).
+  const pageDelay = () => 4000 + Math.random() * 5000;
 
   while (totalCollected < maxItems) {
     if (signal?.aborted) break;
@@ -96,10 +98,11 @@ async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage
       },
     );
 
-    if (resp.status === 429) {
-      // Rate limited — back off and retry once
-      await sleep(10000);
-      continue;
+    if (resp.status === 429 || resp.status === 403) {
+      // IG is telling us to stop. Do NOT retry (the old code looped forever on
+      // 429, which is exactly what gets an account flagged) — keep what we
+      // have and surface the reason.
+      throw new Error(`Instagram rate-limited this account (HTTP ${resp.status}) — stopped. Wait a few hours before batch-downloading again.`);
     }
     if (!resp.ok) throw new Error(`Feed API returned ${resp.status}`);
 
@@ -115,7 +118,7 @@ async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage
     cursor = data.next_max_id;
     if (!data.more_available || !cursor || batch.length === 0) break;
 
-    await sleep(PAGE_DELAY);
+    await sleep(pageDelay());
   }
 }
 
@@ -308,7 +311,12 @@ function updateProgress(banner, { phase, scanned, totalPosts, downloaded, totalM
     html = `<div class="grabbit-progress-text grabbit-progress-warn">Cancelled. Downloaded ${downloaded || 0} files.${skippedHtml}</div>`;
     setTimeout(() => banner.remove(), 5000);
   } else if (phase === 'error') {
-    html = `<div class="grabbit-progress-text grabbit-progress-error">Error: ${error}</div>`;
+    // `error` may carry text from a failed fetch — escape before innerHTML.
+    const safeError = String(error ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    html = `<div class="grabbit-progress-text grabbit-progress-error">Error: ${safeError}</div>`;
     setTimeout(() => banner.remove(), 8000);
   }
 
@@ -480,7 +488,7 @@ async function handleProfileBatchDownload(e) {
       }
 
       updateProgress(banner, { phase: 'downloading', downloaded, totalMedia, skipped });
-      await sleep(300);
+      await sleep(800 + Math.random() * 1200); // CDN fetches, human-ish pace
     }
 
     updateProgress(banner, { phase: 'done', downloaded, skipped });

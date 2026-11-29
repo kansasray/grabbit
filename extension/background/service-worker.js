@@ -1,5 +1,7 @@
 // Grabbit background service worker
 
+importScripts('../lib/web-media.js');
+
 const DOWNLOAD_BASE_DIR = 'grabbit';
 
 // Active backend polls: { taskId: { apiBase, apiKey, filename, subfolder, queueId, pollCount } }
@@ -40,6 +42,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(sendResponse)
       .catch(err => {
         console.error('Grabbit SW backend download error:', err);
+        sendResponse({ success: false, error: err.message });
+      });
+    return true;
+  }
+
+  if (message.action === 'grabPage') {
+    handleGrabPage(message)
+      .then(sendResponse)
+      .catch(err => {
+        console.error('Grabbit SW grabPage error:', err);
         sendResponse({ success: false, error: err.message });
       });
     return true;
@@ -104,10 +116,10 @@ async function handleRecordingAction(action) {
 
     const settings = await chrome.storage.local.get(['apiBaseUrl', 'apiKey']);
     const baseUrl = settings.apiBaseUrl.replace(/\/$/, '');
-    const directUrl = `${baseUrl}${data.download_url}?key=${encodeURIComponent(settings.apiKey || '')}`;
+    const fileUrl = `${baseUrl}${data.download_url}`;
     const downloadPath = `${DOWNLOAD_BASE_DIR}/audio/${data.filename}`;
     try {
-      await chromeDownload(directUrl, downloadPath);
+      await downloadBackendFile(fileUrl, settings.apiKey, downloadPath);
     } catch (err) {
       console.error('Grabbit SW: recording file download failed:', err);
     }
@@ -173,10 +185,14 @@ async function handleDownload({ url, filename, subfolder }) {
   }
 }
 
-function chromeDownload(url, filename) {
+function chromeDownload(url, filename, headers) {
   return new Promise((resolve, reject) => {
+    const options = { url, filename, conflictAction: 'uniquify' };
+    // chrome.downloads supports custom headers for http(s) URLs — used to
+    // send X-API-Key so backend files stream to disk with no buffering.
+    if (headers) options.headers = headers;
     chrome.downloads.download(
-      { url, filename, conflictAction: 'uniquify' },
+      options,
       (downloadId) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
@@ -195,15 +211,91 @@ async function fetchAndDownload(url, filename) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Fetch failed: ${resp.status}`);
   const blob = await resp.blob();
-  const blobUrl = URL.createObjectURL(blob);
+  // MV3 service workers have no URL.createObjectURL — a data: URL is the
+  // only way to hand a fetched blob to chrome.downloads. Fine here: this
+  // fallback only serves small IG CDN media, never large videos.
+  const dataUrl = await blobToDataUrl(blob);
+  return chromeDownload(dataUrl, filename);
+}
 
+/**
+ * Convert a Blob to a data: URL.
+ * MV3 service workers have no URL.createObjectURL, so to feed a fetched blob
+ * into chrome.downloads.download we encode it as a data URL instead.
+ */
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Failed to read blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Download a backend file. The API key is sent in the X-API-Key header (never
+ * in the URL — a query-string key leaks into access logs and browser history).
+ *
+ * Streams via the browser download manager (chrome.downloads supports custom
+ * headers) — NO buffering. The previous fetch→blob→base64 data-URL pipeline
+ * held ~2.4x the file size in service-worker memory and hard-failed above
+ * ~400MB (V8 max string length), breaking large video downloads.
+ */
+async function downloadBackendFile(fileUrl, apiKey, downloadPath) {
+  const headers = [{ name: 'X-API-Key', value: apiKey || '' }];
+  // Cheap HEAD preflight keeps failure detection (404/401 → queue error);
+  // chrome.downloads alone reports HTTP errors only via its own UI.
+  const head = await fetch(fileUrl, {
+    method: 'HEAD',
+    headers: { 'X-API-Key': apiKey || '' },
+  });
+  if (!head.ok) throw new Error(`File fetch failed: ${head.status}`);
+  const result = await chromeDownload(fileUrl, downloadPath, headers);
+  await rememberStagingCleanup(result.downloadId, fileUrl);
+  return result;
+}
+
+// ─── Staging cleanup ───────────────────────────────────────────
+// The backend keeps its own copy (~/Downloads/grabbit/audio/) after the
+// extension saves one under grabbit/<subfolder>/. Once Chrome reports OUR
+// copy 'complete', DELETE the backend copy so exactly one remains. An
+// interrupted download keeps the staging file (so it can be retried).
+// The map lives in storage.session so it survives SW restarts; the listener
+// is registered at top level so a completion event wakes the SW.
+
+const CLEANUP_KEY = 'pendingStagingCleanup';
+
+async function rememberStagingCleanup(downloadId, fileUrl) {
+  if (downloadId === undefined) return;
+  const data = await chrome.storage.session.get(CLEANUP_KEY);
+  const map = data[CLEANUP_KEY] || {};
+  map[downloadId] = fileUrl;
+  await chrome.storage.session.set({ [CLEANUP_KEY]: map });
+}
+
+async function handleDownloadChanged(delta) {
+  const state = delta.state && delta.state.current;
+  if (state !== 'complete' && state !== 'interrupted') return;
+  const data = await chrome.storage.session.get(CLEANUP_KEY);
+  const map = data[CLEANUP_KEY] || {};
+  const fileUrl = map[delta.id];
+  if (!fileUrl) return; // not a backend file
+  delete map[delta.id];
+  await chrome.storage.session.set({ [CLEANUP_KEY]: map });
+  if (state !== 'complete') return;
+
+  const { apiKey } = await chrome.storage.local.get('apiKey');
   try {
-    const result = await chromeDownload(blobUrl, filename);
-    return result;
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    const resp = await fetch(fileUrl, { method: 'DELETE', headers: { 'X-API-Key': apiKey || '' } });
+    if (!resp.ok && resp.status !== 404) console.warn('Grabbit SW: staging cleanup failed', resp.status);
+  } catch (err) {
+    console.warn('Grabbit SW: staging cleanup error', err.message);
   }
 }
+
+chrome.downloads.onChanged.addListener((delta) => {
+  handleDownloadChanged(delta).catch(err => console.warn('Grabbit SW: cleanup', err.message));
+});
 
 // ─── Download queue (chrome.storage.session) ───────────────────
 
@@ -372,10 +464,8 @@ async function pollSingleTask(taskId) {
     console.log('Grabbit SW: backend task completed, downloading file:', downloadPath);
 
     try {
-      // Download via direct URL with API key as query param
-      // (MV3 service workers don't support URL.createObjectURL)
-      const directUrl = `${fileUrl}?key=${encodeURIComponent(info.apiKey)}`;
-      await chromeDownload(directUrl, downloadPath);
+      // Fetch the file with the API key in the X-API-Key header (no key in URL).
+      await downloadBackendFile(fileUrl, info.apiKey, downloadPath);
 
       if (info.queueId) {
         await handleQueueUpdate({ id: info.queueId, status: 'done', filename, progress: 100 });
@@ -397,6 +487,360 @@ async function pollSingleTask(taskId) {
     }
   }
   // Otherwise still in progress — will poll again on next alarm
+}
+
+// ─── Grab all media from any page URL ─────────────────────────
+
+const GRAB_LOAD_TIMEOUT_MS = 30000;
+const GRAB_DOWNLOAD_GAP_MS = 250; // pace downloads; don't hammer the CDN
+const GRAB_PAGE_GAP_MS = 3000;    // pause between paginated pages
+const GRAB_MAX_PAGES_LIMIT = 50;
+const GRAB_MAX_STREAM_JOBS = 30; // yt-dlp jobs per grab (each is a full video download)
+
+/**
+ * Open pageUrl in a background tab (so the user's login cookies apply),
+ * scroll it to trigger lazy-loading, collect <img>/<video>/og:* media URLs,
+ * close the tab, then download every item to grabbit/web/<host>/<page>/.
+ */
+async function handleGrabPage({ pageUrl, queueId, maxPages }) {
+  const u = new URL(pageUrl);
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('Only http(s) URLs are supported');
+  }
+  const origin = `${u.origin}/*`;
+  if (!(await chrome.permissions.contains({ origins: [origin] }))) {
+    throw new Error(`No permission for ${u.hostname} — click Download again and allow access`);
+  }
+  const pageCap = Math.max(1, Math.min(GRAB_MAX_PAGES_LIMIT, parseInt(maxPages, 10) || 1));
+
+  const setQueue = (patch) => queueId && handleQueueUpdate({ id: queueId, ...patch });
+  await setQueue({ status: 'downloading', progress: 0, filename: `Loading ${u.hostname}…` });
+
+  // Crawl state. Pages are visited one at a time in ONE background tab, with a
+  // pause between pages — batch-hammering a site can get the user's own
+  // browser blocked (see ~/.claude/rules/letter.md 2026-11-11).
+  const queue = [normalizePageUrl(pageUrl)];
+  const visited = new Set();
+  const seenMedia = new Set();
+  let folder = null;
+  let firstTitle = '';
+  let fileIndex = 0;
+  let ok = 0;
+  let streamVideos = 0;
+  let stopReason = '';
+  const streamSent = new Set();
+  let streamError = '';
+  const failures = [];
+
+  const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
+  try {
+    while (queue.length && visited.size < pageCap) {
+      const url = queue.shift();
+      if (visited.has(url)) continue;
+      if (visited.size > 0) await sleep(pageGapMs(u.hostname));
+      visited.add(url);
+
+      await chrome.tabs.update(tab.id, { url });
+      await waitForTabComplete(tab.id, GRAB_LOAD_TIMEOUT_MS);
+      const [injection] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: collectPageMedia,
+      });
+      const page = injection?.result;
+      if (!page) { stopReason = 'could not read a page'; break; }
+      if (page.blocked) {
+        stopReason = `site blocked further access (${page.blocked}) — stopped`;
+        break;
+      }
+
+      if (folder === null) {
+        firstTitle = page.title;
+        folder = pageFolder(pageUrl, page.title);
+      }
+      streamVideos += page.streamVideos || 0;
+
+      // Streaming video (blob/MSE player, HLS/DASH manifest) or embedded
+      // players: there is no single file to save — hand the URL to the
+      // backend's yt-dlp, which reassembles the stream into an .mp4.
+      const streamTargets = [...(page.streamUrls || []), ...(page.embeds || [])];
+      if (page.streamVideos > 0 || (page.streamUrls || []).length) streamTargets.unshift(url);
+      for (const target of streamTargets) {
+        if (streamSent.has(target) || streamSent.size >= GRAB_MAX_STREAM_JOBS) continue;
+        streamSent.add(target);
+        try {
+          await sendStreamToBackend(target, folder, page.title);
+        } catch (err) {
+          streamError = err.message;
+        }
+      }
+
+      for (const link of page.nextLinks || []) {
+        let n;
+        try { n = new URL(link); } catch { continue; }
+        if (n.origin !== u.origin) continue; // never wander off-site
+        const key = normalizePageUrl(n.href);
+        if (!visited.has(key) && !queue.includes(key)) queue.push(key);
+      }
+
+      const fresh = dedupeMedia(page.items).filter(it => !seenMedia.has(it.url));
+      for (const it of fresh) {
+        seenMedia.add(it.url);
+        const path = `${DOWNLOAD_BASE_DIR}/${folder}/${filenameFromUrl(it.url, fileIndex++, it.type)}`;
+        try {
+          await chromeDownload(it.url, path);
+          ok++;
+        } catch (err) {
+          failures.push(`${it.url.slice(0, 60)}: ${err.message}`);
+        }
+        await sleep(GRAB_DOWNLOAD_GAP_MS + Math.random() * GRAB_DOWNLOAD_GAP_MS);
+        if (fileIndex >= WEB_MEDIA_MAX_ITEMS * pageCap) break;
+      }
+
+      await setQueue({
+        status: 'downloading',
+        progress: Math.round((visited.size / Math.max(visited.size, Math.min(pageCap, visited.size + queue.length))) * 100),
+        filename: `${firstTitle || u.hostname} — page ${visited.size}, ${ok} files`,
+      });
+    }
+  } finally {
+    chrome.tabs.remove(tab.id).catch(() => {});
+  }
+
+  const notes = [];
+  if (visited.size > 1) notes.push(`${visited.size} pages`);
+  if (streamSent.size) notes.push(`${streamSent.size} video(s) sent to yt-dlp — see their own rows`);
+  if (streamError) notes.push(`yt-dlp: ${streamError.slice(0, 80)}`);
+  if (stopReason) notes.push(stopReason);
+  const summary = `${firstTitle || u.hostname} — ${ok}/${fileIndex} files${notes.length ? ` (${notes.join('; ')})` : ''}`;
+  if (failures.length) console.warn('Grabbit SW grabPage failures:', failures);
+
+  if (ok === 0 && streamSent.size > 0 && !streamError) {
+    await setQueue({ status: 'done', progress: 100, filename: summary });
+    return { success: true, pages: visited.size, downloaded: 0, total: 0, folder, stopReason };
+  }
+  if (ok === 0) {
+    const error = fileIndex === 0
+      ? `No downloadable photos/videos found${notes.length ? ` (${notes.join('; ')})` : ''}`
+      : (failures[0] || 'All downloads failed');
+    await setQueue({ status: 'error', filename: summary, error });
+    return { success: false, error };
+  }
+  await setQueue({
+    status: stopReason ? 'error' : 'done',
+    progress: 100,
+    filename: summary,
+    ...(stopReason ? { error: stopReason } : {}),
+  });
+  return { success: true, pages: visited.size, downloaded: ok, total: fileIndex, folder, stopReason };
+}
+
+/** Queue one yt-dlp job (own popup row) that lands in the grab's folder. */
+async function sendStreamToBackend(target, folder, pageTitle) {
+  const queueId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  await handleQueueUpdate({
+    id: queueId, url: target, status: 'pending', source: 'web', progress: 0,
+    filename: `▶ ${(pageTitle || new URL(target).hostname).slice(0, 50)}`,
+  });
+  try {
+    await handleBackendDownload({ pageUrl: target, format: 'best', filenameHint: null, subfolder: folder, queueId });
+  } catch (err) {
+    await handleQueueUpdate({ id: queueId, status: 'error', error: err.message });
+    throw err;
+  }
+}
+
+/** Page identity for crawl de-dup: drop #hash only (query = page number). */
+function normalizePageUrl(url) {
+  const n = new URL(url);
+  n.hash = '';
+  return n.href;
+}
+
+// Meta sites flag fast/regular navigation hardest — go much slower there.
+const STRICT_SITES = /(^|\.)(instagram\.com|facebook\.com|threads\.net|threads\.com)$/i;
+
+/** Jittered gap between paginated pages (a fixed rhythm reads as a bot). */
+function pageGapMs(hostname) {
+  const base = STRICT_SITES.test(hostname) ? 8000 : GRAB_PAGE_GAP_MS;
+  return base + Math.random() * base;
+}
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      // Slow pages: collect whatever has rendered so far instead of failing.
+      resolve();
+    }, timeoutMs);
+    function onUpdated(id, info) {
+      if (id === tabId && info.status === 'complete') {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        resolve();
+      }
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId).then(t => {
+      if (t.status === 'complete') onUpdated(tabId, { status: 'complete' });
+    }).catch(err => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Injected into the page (serialised by chrome.scripting — must be fully
+ * self-contained, no outer references). Returns
+ * { title, items: [{url, type}], streamVideos }.
+ */
+async function collectPageMedia() {
+  const MIN_SIDE = 150; // skip icons, avatars, tracking pixels
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  // Scroll down to trigger lazy-loaded media, then back to top.
+  for (let i = 0; i < 8; i++) {
+    const before = document.documentElement.scrollHeight;
+    window.scrollBy(0, window.innerHeight);
+    await sleep(400);
+    if (window.scrollY + window.innerHeight >= before - 2) break;
+  }
+  window.scrollTo(0, 0);
+  await sleep(300);
+
+  const abs = (v) => {
+    if (!v) return null;
+    try { return new URL(v, document.baseURI).href; } catch { return null; }
+  };
+  // Largest candidate from a srcset ("a.jpg 320w, b.jpg 1080w" / "x 2x").
+  const bestFromSrcset = (srcset) => {
+    if (!srcset) return null;
+    let best = null; let bestScore = -1;
+    for (const part of srcset.split(',')) {
+      const [url, desc] = part.trim().split(/\s+/);
+      if (!url) continue;
+      const n = parseFloat(desc) || 1;
+      const score = desc && desc.endsWith('w') ? n : n * 1000;
+      if (score > bestScore) { best = url; bestScore = score; }
+    }
+    return abs(best);
+  };
+  const isMediaFile = (url, exts) => {
+    try {
+      return new RegExp(`\\.(${exts})$`, 'i').test(new URL(url).pathname);
+    } catch { return false; }
+  };
+  const IMG_EXT = 'jpe?g|png|gif|webp|avif|bmp|heic';
+  const VID_EXT = 'mp4|webm|mov|m4v|mkv|ogv';
+  const STREAM_EXT = 'm3u8|mpd';
+  const streamUrls = []; // HLS/DASH manifests → handed to yt-dlp, not chrome.downloads
+
+  const items = [];
+  const push = (url, type) => {
+    if (url && /^https?:/i.test(url) && !/\.svg(\?|$)/i.test(url)) items.push({ url, type });
+  };
+
+  // Open Graph / Twitter card media (usually the page's main photo/video).
+  for (const m of document.querySelectorAll('meta[property], meta[name]')) {
+    const key = (m.getAttribute('property') || m.getAttribute('name') || '').toLowerCase();
+    const val = abs(m.getAttribute('content'));
+    if (['og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream'].includes(key)) {
+      if (isMediaFile(val, VID_EXT)) push(val, 'video');
+      else if (isMediaFile(val, STREAM_EXT)) streamUrls.push(val);
+    } else if (['og:image', 'og:image:url', 'og:image:secure_url', 'twitter:image'].includes(key)) {
+      push(val, 'image');
+    }
+  }
+
+  for (const img of document.images) {
+    const loaded = img.complete && img.naturalWidth > 0;
+    if (loaded && Math.min(img.naturalWidth, img.naturalHeight) < MIN_SIDE) continue;
+    if (!loaded) {
+      // Not yet loaded (lazy, background tab): judge by declared size if any.
+      const w = parseInt(img.getAttribute('width'), 10);
+      const h = parseInt(img.getAttribute('height'), 10);
+      if ((w && w < MIN_SIDE) || (h && h < MIN_SIDE)) continue;
+    }
+    const lazy = img.dataset.srcset || img.dataset.src || img.dataset.original || img.dataset.lazySrc;
+    const pic = img.closest('picture');
+    const picSrcset = pic ? [...pic.querySelectorAll('source')].map(s => s.srcset).find(Boolean) : null;
+    const url = bestFromSrcset(img.srcset) || bestFromSrcset(picSrcset) ||
+      bestFromSrcset(img.dataset.srcset) || abs(lazy) || abs(img.currentSrc || img.src);
+    push(url, 'image');
+  }
+
+  let streamVideos = 0;
+  for (const v of document.querySelectorAll('video')) {
+    const cands = [v.currentSrc, v.src, ...[...v.querySelectorAll('source')].map(s => s.src)]
+      .map(abs).filter(u => u && /^https?:/i.test(u));
+    const manifest = cands.find(u => isMediaFile(u, STREAM_EXT));
+    if (manifest) {
+      streamUrls.push(manifest);
+    } else if (cands.length) {
+      push(cands[0], 'video');
+    } else if (v.currentSrc || v.src || v.querySelector('source')) {
+      streamVideos++; // blob:/MSE stream (HLS/DASH) — no direct file to grab
+    }
+  }
+
+  // Direct links to media files (galleries often link thumbnails → full size).
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = abs(a.getAttribute('href'));
+    if (isMediaFile(href, IMG_EXT)) push(href, 'image');
+    else if (isMediaFile(href, VID_EXT)) push(href, 'video');
+    else if (isMediaFile(href, STREAM_EXT)) streamUrls.push(href);
+  }
+
+  // Embedded players (YouTube, Vimeo, …) → each embed URL goes to yt-dlp.
+  const EMBED = /(youtube(-nocookie)?\.com\/(embed|shorts)\/|player\.vimeo\.com\/video\/|dailymotion\.com\/embed|facebook\.com\/plugins\/video|streamable\.com\/[eo]\/|twitch\.tv|player\.bilibili\.com|tiktok\.com\/embed|instagram\.com\/(p|reel)\/[^/]+\/embed|jwplayer|brightcove|wistia|kaltura)/i;
+  const embeds = [];
+  for (const f of document.querySelectorAll('iframe[src], iframe[data-src]')) {
+    const src = abs(f.getAttribute('src') || f.getAttribute('data-src'));
+    if (src && /^https?:/i.test(src) && EMBED.test(src)) embeds.push(src);
+  }
+
+  // Blocked / challenge page? (HTTP status via Navigation Timing, Chrome 109+)
+  let blocked = '';
+  const nav = performance.getEntriesByType('navigation')[0];
+  const status = nav && nav.responseStatus;
+  if (status === 403 || status === 429 || status === 503) blocked = `HTTP ${status}`;
+  else if (/captcha|just a moment|attention required|access denied|are you a robot|驗證/i.test(document.title)) {
+    blocked = `challenge page "${document.title.slice(0, 40)}"`;
+  }
+
+  // Pagination: rel=next, plus numbered / "next" links inside a pager.
+  const nextLinks = [];
+  const addLink = (href) => {
+    const h = abs(href);
+    if (!h || !/^https?:/i.test(h)) return;
+    const here = new URL(location.href); here.hash = '';
+    const there = new URL(h); there.hash = '';
+    if (there.href !== here.href) nextLinks.push(there.href);
+  };
+  for (const el of document.querySelectorAll('link[rel~="next"], a[rel~="next"]')) addLink(el.getAttribute('href'));
+  const NEXT_TEXT = /^(next|next page|more|older|下一頁|下一页|下頁|次へ|次のページ|다음|›|»|>|→|>>)$/i;
+  const PAGER = /pag(e|in|ing)|pager|nav-links|page-numbers|wp-pagenavi/i;
+  for (const a of document.querySelectorAll('a[href]')) {
+    const text = (a.textContent || a.getAttribute('aria-label') || '').trim();
+    const aria = (a.getAttribute('aria-label') || '').trim();
+    const inPager = !!a.closest('nav, [class*="pag" i], [id*="pag" i], [aria-label*="pag" i], [role="navigation"]') ||
+      PAGER.test(a.className || '');
+    const isNumber = /^\d{1,4}$/.test(text);
+    const isNext = NEXT_TEXT.test(text) || /^(next|下一頁)/i.test(aria);
+    if ((isNumber && inPager) || (isNext && (inPager || text.length > 1))) addLink(a.getAttribute('href'));
+  }
+
+  return {
+    title: document.title || '', items, streamVideos, blocked,
+    nextLinks: [...new Set(nextLinks)],
+    streamUrls: [...new Set(streamUrls)],
+    embeds: [...new Set(embeds)],
+  };
 }
 
 // ─── Download history (deduplication) ─────────────────────────

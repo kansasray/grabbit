@@ -7,7 +7,8 @@
     "activeTab",
     "alarms",
     "downloads",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "https://www.instagram.com/*",
@@ -26,7 +27,9 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.instagram.com/*"],
+      "matches": [
+        "https://www.instagram.com/*"
+      ],
       "js": [
         "lib/constants.js",
         "content/shared/dom-utils.js",
@@ -39,11 +42,15 @@
         "content/instagram/ig-profile-injector.js",
         "content/instagram/ig-content.js"
       ],
-      "css": ["content/instagram/ig-styles.css"],
+      "css": [
+        "content/instagram/ig-styles.css"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://www.youtube.com/*"],
+      "matches": [
+        "https://www.youtube.com/*"
+      ],
       "js": [
         "lib/constants.js",
         "content/shared/dom-utils.js",
@@ -53,7 +60,9 @@
         "content/youtube/yt-injector.js",
         "content/youtube/yt-content.js"
       ],
-      "css": ["content/youtube/yt-styles.css"],
+      "css": [
+        "content/youtube/yt-styles.css"
+      ],
       "run_at": "document_idle"
     }
   ],
@@ -70,5 +79,9 @@
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
-  }
+  },
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ]
 }
