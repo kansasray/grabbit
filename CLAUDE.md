@@ -7,7 +7,7 @@ Personal Chrome MV3 extension + FastAPI backend for downloading Instagram and Yo
 - 後端 launchd `com.grabbit.backend` → `backend/start.sh` 綁 `127.0.0.1:8002`;API key 在 `~/.config/grabbit/api_key`(600)。
 - 擴充功能以「載入未封裝項目」裝在 Chrome 設定檔 Coltrane(Profile 1);改完要在 chrome://extensions 按重新載入。
 - 開發在 `main`(`harden/token-burst-2026-05-22` 已於 2026-11-30 併入)。
-- 測試:pytest 113 項 + `node --test extension/tests/*.test.js` 15 項全綠。
+- 測試:pytest 113 項 + `node --test extension/tests/*.test.js` 16 項全綠。
 
 ## Stack
 - Languages: JavaScript (extension), Python 3.13 (backend)
@@ -59,7 +59,7 @@ GRABBIT_API_KEY=test-key-0123456789 .venv/bin/python -m pytest  # gitleaks:allow
 - Popup 貼非 FB/YT 網址 → 擴充功能自己開背景分頁抓 `<img>/<video>/og:*`(`collectPageMedia`),不經後端;每個網域第一次要授權(optional_host_permissions)。串流(blob/HLS/DASH)與內嵌播放器 → 交後端 yt-dlp;DRM 內容無解。helper 測試:`node --test extension/tests/web-media.test.js`
 
 ## 最近變更
-- 2026-11-30(二):影片深層偵測(resource timing / JSON-LD / inline script / Shadow DOM / iframe)、「用我的登入抓影片」cookie 轉交(預設關)、「只抓影片」選項。
+- 2026-11-30(二):影片深層偵測(resource timing / JSON-LD / inline script / Shadow DOM / iframe)、「用我的登入抓影片」cookie 轉交(預設關)、「只抓影片」選項、popup「Clear all」(清卡住項目 + 停止進行中的抓取)。
 - 2026-11-30:貼任意網址抓整頁照片/影片(含分頁爬取、被擋即停)、串流/內嵌影片交 yt-dlp(後端改收任意公開網域 + 內網 IP 阻擋)、下載完成自動清 staging、修 `/files` HEAD 405(6/10 起所有後端下載都壞)、IG 批次改人類節奏且 429 即停、port 8001→8002。
 - 2026-06-10:xhigh code review 15 項 findings 全修(CI、串流下載、設定解析、安全)。
   完整內容見 `HISTORY.md`。

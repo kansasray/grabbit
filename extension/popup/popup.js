@@ -31,12 +31,15 @@ const STATUS_ICONS = {
 function renderQueue(items) {
   const container = document.getElementById('queue-container');
   const clearBtn = document.getElementById('clear-btn');
+  const clearAllBtn = document.getElementById('clear-all-btn');
 
   if (!items || items.length === 0) {
     container.innerHTML = '<p class="empty-state">No recent downloads</p>';
     clearBtn.style.display = 'none';
+    clearAllBtn.style.display = 'none';
     return;
   }
+  clearAllBtn.style.display = 'block';
 
   const hasFinished = items.some(i => i.status === 'done' || i.status === 'error');
   clearBtn.style.display = hasFinished ? 'block' : 'none';
@@ -98,6 +101,16 @@ document.getElementById('clear-btn').addEventListener('click', async () => {
   const data = await chrome.storage.session.get('downloadQueue');
   const queue = (data.downloadQueue || []).filter(q => q.status === 'downloading' || q.status === 'pending');
   await chrome.storage.session.set({ downloadQueue: queue });
+  refreshQueue();
+});
+
+// Clear all: also rows stuck mid-way (e.g. the service worker was restarted
+// and lost its polling state). The SW stops running grabs and polls too.
+document.getElementById('clear-all-btn').addEventListener('click', async () => {
+  try {
+    await chrome.runtime.sendMessage({ action: 'clearAllJobs' });
+  } catch { /* SW unavailable — clear the list ourselves below */ }
+  await chrome.storage.session.set({ downloadQueue: [] });
   refreshQueue();
 });
 

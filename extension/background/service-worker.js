@@ -47,6 +47,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.action === 'clearAllJobs') {
+    clearAllJobs()
+      .then(() => sendResponse({ success: true }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
   if (message.action === 'grabPage') {
     handleGrabPage(message)
       .then(sendResponse)
@@ -516,6 +523,17 @@ async function pollSingleTask(taskId) {
 
 // ─── Grab all media from any page URL ─────────────────────────
 
+// Bumped by "Clear all": running grabs compare their start generation and
+// stop at the next checkpoint (their tab is closed by their own finally).
+let grabGeneration = 0;
+
+async function clearAllJobs() {
+  grabGeneration++;
+  activePollTasks.clear(); // backend tasks keep running server-side but are no longer fetched
+  stopAlarmIfIdle();
+  await chrome.storage.session.set({ downloadQueue: [] });
+}
+
 const GRAB_LOAD_TIMEOUT_MS = 30000;
 const GRAB_DOWNLOAD_GAP_MS = 250; // pace downloads; don't hammer the CDN
 const GRAB_PAGE_GAP_MS = 3000;    // pause between paginated pages
@@ -557,9 +575,12 @@ async function handleGrabPage({ pageUrl, queueId, maxPages, useLogin, videosOnly
   let streamError = '';
   const failures = [];
 
+  const myGeneration = grabGeneration;
+  const cancelled = () => grabGeneration !== myGeneration;
   const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
   try {
     while (queue.length && visited.size < pageCap) {
+      if (cancelled()) return { success: false, error: 'Cancelled' };
       const url = queue.shift();
       if (visited.has(url)) continue;
       if (visited.size > 0) await sleep(pageGapMs(u.hostname));
@@ -614,6 +635,7 @@ async function handleGrabPage({ pageUrl, queueId, maxPages, useLogin, videosOnly
         .filter(it => !seenMedia.has(it.url))
         .filter(it => !videosOnly || it.type === 'video');
       for (const it of fresh) {
+        if (cancelled()) return { success: false, error: 'Cancelled' };
         seenMedia.add(it.url);
         const path = `${DOWNLOAD_BASE_DIR}/${folder}/${filenameFromUrl(it.url, fileIndex++, it.type)}`;
         try {

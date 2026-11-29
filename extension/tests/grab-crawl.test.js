@@ -181,3 +181,14 @@ test('videos-only on a photo-only page reports nothing found', async () => {
   assert.equal(r.success, false);
   assert.match(r.error, /No downloadable/);
 });
+
+test('clearAllJobs stops a running grab and empties the queue', async () => {
+  const pages = { [`${O}/p1`]: page(1), [`${O}/p2`]: page(2), [`${O}/p3`]: page(3) };
+  const { ctx, visits } = loadSW(pages);
+  const run = ctx.handleGrabPage({ pageUrl: `${O}/p1`, maxPages: 3 });
+  await new Promise(r => setTimeout(r, 0));
+  await ctx.clearAllJobs();
+  const r = await run;
+  assert.equal(r.error, 'Cancelled');
+  assert.ok(visits.length < 3, `visited ${visits.length}`);
+});
