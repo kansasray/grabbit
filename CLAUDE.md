@@ -54,12 +54,13 @@ GRABBIT_API_KEY=test-key-0123456789 .venv/bin/python -m pytest  # gitleaks:allow
 - 後端 staging = `~/Downloads/grabbit/audio/`;擴充功能存好自己那份(chrome.downloads `complete`)後 `DELETE /files/{id}` 清 staging。launchd 後端受 TCC 限制,刪不了別的 app 建的檔(OBS 錄音)→ 409 保留,屬正常
 - `/api/download` 預設接受任意公開網域(`allow_public_domains`),SSRF 防線是 `config.is_public_host`(DNS 解析全為 global IP 才放行)
 - Popup「用我的登入抓影片」(預設關):`chrome.cookies.getAll({url})` 只取該網址的 cookie 隨 `/api/download` 送出 → 後端寫 0600 暫存 Netscape 檔、跑完即刪;cookie 不入 queue/poll state、不入 log,422 不回顯 input(`main.py` handler)
+- IG 私有 API 會無預警 404(2026-11 起 web_profile_info、feed/user 皆是),單篇 `media/info` 仍可用;批次以它為主幹,勿換端點硬試
 - **Kansas 不希望 Claude 經手他下載的內容**:不要網址、不讀下載 log/檔案,驗證用自建 fixture
 - Port 是 **8002**(8001 被 Analogue design-tool API 占用,2026-11-29 改)
 - Popup 貼非 FB/YT 網址 → 擴充功能自己開背景分頁抓 `<img>/<video>/og:*`(`collectPageMedia`),不經後端;每個網域第一次要授權(optional_host_permissions)。串流(blob/HLS/DASH)與內嵌播放器 → 交後端 yt-dlp;DRM 內容無解。helper 測試:`node --test extension/tests/web-media.test.js`
 
 ## 最近變更
+- 2026-11-30(三):IG「Grabbit All」— web_profile_info / feed API 皆 404 → 改由格狀牆逐篇 media/info(捲動一屏、3–7 s/篇、每 12–20 篇歇 30–60 s、429/403 即停);feed 404 記 24 h(`igFeedDeadAt`)。
 - 2026-11-30(二):影片深層偵測(resource timing / JSON-LD / inline script / Shadow DOM / iframe)、「用我的登入抓影片」cookie 轉交(預設關)、「只抓影片」選項、popup「Clear all」(清卡住項目 + 停止進行中的抓取)。
 - 2026-11-30:貼任意網址抓整頁照片/影片(含分頁爬取、被擋即停)、串流/內嵌影片交 yt-dlp(後端改收任意公開網域 + 內網 IP 阻擋)、下載完成自動清 staging、修 `/files` HEAD 405(6/10 起所有後端下載都壞)、IG 批次改人類節奏且 429 即停、port 8001→8002。
-- 2026-06-10:xhigh code review 15 項 findings 全修(CI、串流下載、設定解析、安全)。
   完整內容見 `HISTORY.md`。

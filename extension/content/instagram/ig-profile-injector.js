@@ -54,8 +54,20 @@ async function fetchUserInfo(username) {
     },
   );
 
-  if (resp.status === 404) throw new Error('User not found');
   if (resp.status === 401) throw new Error('Login to Instagram required');
+  if (resp.status === 429 || resp.status === 403) {
+    throw new Error(`Instagram rate-limited this account (HTTP ${resp.status}) — stopped. Wait a few hours before batch-downloading again.`);
+  }
+  if (resp.status === 404) {
+    // IG now often 404s web_profile_info even for existing accounts. Fall back
+    // to the user id embedded in the profile page itself (no extra request).
+    const pk = await userIdFromGridPost(username);
+    if (pk) {
+      return { pk, username, fullName: '', mediaCount: 0, isPrivate: false,
+        followedByViewer: true, fromPage: true };
+    }
+    throw new Error('Instagram user-info API returned 404 and no post in the grid gave the owner id — scroll so posts are visible, then try again');
+  }
   if (!resp.ok) throw new Error(`User info API returned ${resp.status}`);
 
   const data = await resp.json();
@@ -72,8 +84,35 @@ async function fetchUserInfo(username) {
   };
 }
 
-async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage = null }) {
+/**
+ * Profile owner's numeric id via a post in the profile grid: media/info (the
+ * same endpoint single-post download uses) returns the post owner's pk.
+ * Checks up to 3 posts so a pinned collab post by someone else is skipped;
+ * only accepts an owner whose username matches the profile.
+ */
+async function userIdFromGridPost(username) {
+  const codes = [];
+  for (const a of document.querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"]')) {
+    const code = extractShortcode(a.href);
+    if (code && code.length <= 11 && !codes.includes(code)) codes.push(code);
+    if (codes.length >= 3) break;
+  }
+  for (const code of codes) {
+    const data = await fetchMediaInfo(code);
+    const user = data.items?.[0]?.user;
+    if (user?.pk && user.username?.toLowerCase() === username.toLowerCase()) {
+      return String(user.pk);
+    }
+    await sleep(1500 + Math.random() * 2000);
+  }
+  return null;
+}
+
+async function* paginateUserFeed(userId, { username = null, maxItems = 100, signal = null, onPage = null }) {
   let cursor = null;
+  // IG's web client lists a profile via the username feed; the numeric-id
+  // feed now 404s for many accounts. Try username first, id as fallback.
+  let useUsername = Boolean(username);
   let totalCollected = 0;
   const PER_PAGE = 33;
   // Human-paced: 4–9 s between feed pages (was a fixed 1.5 s — a rhythm no
@@ -86,8 +125,11 @@ async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage
     const params = new URLSearchParams({ count: String(PER_PAGE) });
     if (cursor) params.set('max_id', cursor);
 
+    const feedUrl = useUsername
+      ? `https://www.instagram.com/api/v1/feed/user/${encodeURIComponent(username)}/username/?${params}`
+      : `https://www.instagram.com/api/v1/feed/user/${userId}/?${params}`;
     const resp = await fetch(
-      `https://www.instagram.com/api/v1/feed/user/${userId}/?${params}`,
+      feedUrl,
       {
         credentials: 'include',
         headers: {
@@ -104,6 +146,16 @@ async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage
       // have and surface the reason.
       throw new Error(`Instagram rate-limited this account (HTTP ${resp.status}) — stopped. Wait a few hours before batch-downloading again.`);
     }
+    if (resp.status === 404 && useUsername && !cursor && userId) {
+      useUsername = false;
+      await sleep(1500 + Math.random() * 2000);
+      continue;
+    }
+    if (resp.status === 404) {
+      const err = new Error('Instagram feed API returned 404');
+      err.code = 'FEED_404';
+      throw err;
+    }
     if (!resp.ok) throw new Error(`Feed API returned ${resp.status}`);
 
     const data = await resp.json();
@@ -119,6 +171,63 @@ async function* paginateUserFeed(userId, { maxItems = 100, signal = null, onPage
     if (!data.more_available || !cursor || batch.length === 0) break;
 
     await sleep(pageDelay());
+  }
+}
+
+/**
+ * Fallback when the feed API is gone: scroll the profile grid like a person
+ * would (IG loads more posts itself), collect post shortcodes from the DOM,
+ * then fetch each with media/info — the endpoint single-post download uses.
+ * media/info items have the same shape as feed items, so parseFeedItem works.
+ */
+async function* paginateGrid({ maxItems = 100, signal = null, onPage = null }) {
+  const codes = [];
+  const collect = () => {
+    for (const a of document.querySelectorAll('main a[href*="/p/"], main a[href*="/reel/"]')) {
+      const code = extractShortcode(a.href);
+      if (code && code.length <= 11 && !codes.includes(code)) codes.push(code);
+    }
+  };
+  collect();
+  let idle = 0;
+  while (codes.length < maxItems && idle < 4) {
+    if (signal?.aborted) return;
+    const before = codes.length;
+    // Scroll about a screen at a time, like reading the grid — not a jump
+    // to the bottom.
+    window.scrollBy(0, window.innerHeight * (0.7 + Math.random() * 0.3));
+    await sleep(1500 + Math.random() * 2500);
+    collect();
+    idle = codes.length === before ? idle + 1 : 0;
+    if (onPage) onPage({ collected: 0, found: codes.length });
+  }
+  window.scrollTo(0, 0);
+
+  const targets = codes.slice(0, maxItems);
+  let done = 0;
+  let nextBreak = 12 + Math.floor(Math.random() * 9);
+  for (const code of targets) {
+    if (signal?.aborted) return;
+    let data;
+    try {
+      data = await fetchMediaInfo(code);
+    } catch (e) {
+      if (/ (429|403)$/.test(e.message)) {
+        throw new Error(`Instagram rate-limited this account (${e.message}) — stopped. Wait a few hours before batch-downloading again.`);
+      }
+      continue; // one unavailable post shouldn't sink the run
+    }
+    done += 1;
+    if (onPage) onPage({ collected: done, total: targets.length });
+    if (data.items?.length) yield data.items.slice(0, 1);
+    // 3–7 s per post, plus a 30–60 s break every 12–20 posts: a sustained,
+    // modest request rate instead of a steady machine rhythm.
+    if (done >= nextBreak) {
+      await sleep(30000 + Math.random() * 30000);
+      nextBreak = done + 12 + Math.floor(Math.random() * 9);
+    } else {
+      await sleep(3000 + Math.random() * 4000);
+    }
   }
 }
 
@@ -362,14 +471,7 @@ async function handleProfileBatchDownload(e) {
     const allMedia = [];
     let scanned = 0;
 
-    for await (const batch of paginateUserFeed(userInfo.pk, {
-      maxItems,
-      signal,
-      onPage: ({ collected }) => {
-        scanned = collected;
-        updateProgress(banner, { phase: 'scanning', scanned, totalPosts: maxItems });
-      },
-    })) {
+    const addBatch = (batch) => {
       for (const item of batch) {
         const parsed = parseFeedItem(item);
         for (const m of parsed.media) {
@@ -380,6 +482,51 @@ async function handleProfileBatchDownload(e) {
             timestamp: parsed.timestamp,
           });
         }
+      }
+    };
+
+    // Feed API 404s for many accounts now; once seen, skip straight to the
+    // grid for 24 h instead of re-probing dead endpoints every run.
+    const FEED_DEAD_MS = 24 * 60 * 60 * 1000;
+    const { igFeedDeadAt = 0 } = await chrome.storage.local.get('igFeedDeadAt');
+    let useGrid = Date.now() - igFeedDeadAt < FEED_DEAD_MS;
+
+    if (!useGrid) {
+      try {
+        for await (const batch of paginateUserFeed(userInfo.pk, {
+          username,
+          maxItems,
+          signal,
+          onPage: ({ collected }) => {
+            scanned = collected;
+            updateProgress(banner, { phase: 'scanning', scanned, totalPosts: maxItems });
+          },
+        })) {
+          if (userInfo.fromPage && batch.length) {
+            const owner = batch[0].user?.username;
+            if (!owner || owner.toLowerCase() !== username.toLowerCase()) {
+              throw new Error('Page data belongs to a different profile — reload this profile page and try again');
+            }
+          }
+          addBatch(batch);
+        }
+      } catch (e) {
+        if (e.code !== 'FEED_404' || allMedia.length) throw e;
+        await chrome.storage.local.set({ igFeedDeadAt: Date.now() });
+        useGrid = true;
+      }
+    }
+
+    if (useGrid) {
+      for await (const batch of paginateGrid({
+        maxItems,
+        signal,
+        onPage: ({ collected, total, found }) => {
+          scanned = collected;
+          updateProgress(banner, { phase: 'scanning', scanned, totalPosts: total ?? found ?? '?' });
+        },
+      })) {
+        addBatch(batch);
       }
     }
 
